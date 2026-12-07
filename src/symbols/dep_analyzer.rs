@@ -143,8 +143,12 @@ impl DepsFiller<'_> {
   /// Visits a computed member/property key. These reference a value even when
   /// they appear inside a type (e.g. `{ [someSymbol]: never }`).
   fn visit_computed_key(&mut self, key: &PropertyKey<'_>) {
+    // non-computed literal keys (`"a"`, `1`) are not expressions and have no deps
+    let Some(expr) = key.as_expression() else {
+      return;
+    };
     self.with_context(ReferenceNamespace::Value, |filler| {
-      filler.visit_expression(key.to_expression());
+      filler.visit_expression(expr);
     });
   }
 
@@ -400,7 +404,7 @@ impl<'a> Visit<'a> for DepsFiller<'_> {
   }
 
   fn visit_ts_property_signature(&mut self, n: &TSPropertySignature<'a>) {
-    if n.computed {
+    if n.key.is_computed() {
       self.visit_computed_key(&n.key);
     }
     if let Some(type_ann) = &n.type_annotation {
@@ -409,7 +413,7 @@ impl<'a> Visit<'a> for DepsFiller<'_> {
   }
 
   fn visit_ts_method_signature(&mut self, n: &TSMethodSignature<'a>) {
-    if n.computed {
+    if n.key.is_computed() {
       self.visit_computed_key(&n.key);
     }
     match n.kind {

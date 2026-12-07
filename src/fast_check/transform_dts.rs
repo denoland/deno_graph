@@ -524,7 +524,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
                     members.push(TSSignature::new_ts_property_signature(
                       prop.span,
                       false,
-                      false,
                       as_readonly,
                       prop.key.clone_in_with_semantic_ids(self.allocator),
                       Some(type_ann(self.allocator, ts_type)),
@@ -541,8 +540,7 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
               if prop.method {
                 // Convert method to TSMethodSignature
                 if let Expression::FunctionExpression(func) = &prop.value {
-                  let (key, computed) =
-                    self.prop_key_to_expr_key(&prop.key, prop.computed);
+                  let key = prop.key.clone_in_with_semantic_ids(self.allocator);
                   let kind = match prop.kind {
                     PropertyKind::Get => TSMethodSignatureKind::Get,
                     PropertyKind::Set => TSMethodSignatureKind::Set,
@@ -552,7 +550,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
                     TSMethodSignature::new(
                       prop.span,
                       key,
-                      computed,
                       false,
                       kind,
                       func
@@ -581,8 +578,7 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
                 continue;
               }
 
-              let (key, computed) =
-                self.prop_key_to_expr_key(&prop.key, prop.computed);
+              let key = prop.key.clone_in_with_semantic_ids(self.allocator);
 
               let init_type = match self.expr_to_ts_type(
                 &prop.value,
@@ -599,7 +595,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
               members.push(TSSignature::TSPropertySignature(Box::new_in(
                 TSPropertySignature::new(
                   prop.span,
-                  computed,
                   false,
                   as_readonly,
                   key,
@@ -821,7 +816,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
                   TSMethodSignature::new(
                     SPAN,
                     method.key.clone_in_with_semantic_ids(self.allocator),
-                    method.computed,
                     method.optional,
                     kind,
                     method
@@ -854,7 +848,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
                 Box::new_in(
                   TSPropertySignature::new(
                     SPAN,
-                    prop.computed,
                     prop.optional,
                     prop.readonly,
                     prop.key.clone_in_with_semantic_ids(self.allocator),
@@ -955,26 +948,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
       | Expression::ComputedMemberExpression(_)
       | Expression::StaticMemberExpression(_)
       | Expression::PrivateFieldExpression(_) => None,
-    }
-  }
-
-  fn prop_key_to_expr_key(
-    &self,
-    key: &PropertyKey<'a>,
-    computed: bool,
-  ) -> (PropertyKey<'a>, bool) {
-    match key {
-      PropertyKey::StaticIdentifier(_)
-      | PropertyKey::PrivateIdentifier(_)
-      | PropertyKey::StringLiteral(_)
-      | PropertyKey::NumericLiteral(_)
-      | PropertyKey::BigIntLiteral(_) => {
-        (key.clone_in_with_semantic_ids(self.allocator), computed)
-      }
-      _ => {
-        // Expression variant - keep as computed
-        (key.clone_in_with_semantic_ids(self.allocator), true)
-      }
     }
   }
 
@@ -1267,7 +1240,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
             // Regular method / getter / setter
             match valid_prop_name(self.allocator, self.scoping, &method.key) {
               Some(new_prop_name) => {
-                method.computed = is_computed_prop_key(&new_prop_name);
                 method.key = new_prop_name;
               }
               _ => {
@@ -1291,7 +1263,6 @@ impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
 
           match valid_prop_name(self.allocator, self.scoping, &prop.key) {
             Some(new_prop_name) => {
-              prop.computed = is_computed_prop_key(&new_prop_name);
               prop.key = new_prop_name;
             }
             _ => {
@@ -1751,20 +1722,6 @@ fn is_well_known_symbol_expr(
   WELL_KNOWN_SYMBOL_NAMES.contains(&member_expr.property.name.as_str())
 }
 
-/// Whether a property key must be emitted in computed (`[...]`) form.
-/// Literal keys produced by `valid_prop_name` (ex. `["a" as string]` -> `"a"`)
-/// are emitted as plain keys.
-fn is_computed_prop_key(key: &PropertyKey) -> bool {
-  !matches!(
-    key,
-    PropertyKey::StaticIdentifier(_)
-      | PropertyKey::PrivateIdentifier(_)
-      | PropertyKey::StringLiteral(_)
-      | PropertyKey::NumericLiteral(_)
-      | PropertyKey::BigIntLiteral(_)
-  )
-}
-
 fn valid_prop_name<'a>(
   allocator: &'a Allocator,
   scoping: Option<&Scoping>,
@@ -1782,12 +1739,24 @@ fn valid_prop_name<'a>(
       PropertyKey::PrivateIdentifier(_) => {
         Some(key.clone_in_with_semantic_ids(allocator))
       }
-      // Expression variants
-      PropertyKey::StringLiteral(_)
-      | PropertyKey::NumericLiteral(_)
-      | PropertyKey::BigIntLiteral(_) => {
+      PropertyKey::StaticStringLiteral(_)
+      | PropertyKey::StaticNumericLiteral(_)
+      | PropertyKey::StaticBigIntLiteral(_) => {
         Some(key.clone_in_with_semantic_ids(allocator))
       }
+      // computed literal keys (`["a"]`, `[1]`, `[1n]`) are emitted as plain
+      // keys, matching the pre-oxc-0.160 `computed = false` behavior
+      PropertyKey::StringLiteral(s) => Some(PropertyKey::StaticStringLiteral(
+        s.clone_in_with_semantic_ids(allocator),
+      )),
+      PropertyKey::NumericLiteral(n) => {
+        Some(PropertyKey::StaticNumericLiteral(
+          n.clone_in_with_semantic_ids(allocator),
+        ))
+      }
+      PropertyKey::BigIntLiteral(b) => Some(PropertyKey::StaticBigIntLiteral(
+        b.clone_in_with_semantic_ids(allocator),
+      )),
       PropertyKey::TemplateLiteral(tpl) => {
         if tpl.quasis.is_empty() && tpl.expressions.len() == 1 {
           prop_name_from_expr(allocator, scoping, &tpl.expressions[0])
@@ -1833,13 +1802,13 @@ fn valid_prop_name<'a>(
     expr: &Expression<'a>,
   ) -> Option<PropertyKey<'a>> {
     match expr {
-      Expression::StringLiteral(s) => Some(PropertyKey::StringLiteral(
+      Expression::StringLiteral(s) => Some(PropertyKey::StaticStringLiteral(
         s.clone_in_with_semantic_ids(allocator),
       )),
-      Expression::NumericLiteral(n) => Some(PropertyKey::NumericLiteral(
+      Expression::NumericLiteral(n) => Some(PropertyKey::StaticNumericLiteral(
         n.clone_in_with_semantic_ids(allocator),
       )),
-      Expression::BigIntLiteral(b) => Some(PropertyKey::BigIntLiteral(
+      Expression::BigIntLiteral(b) => Some(PropertyKey::StaticBigIntLiteral(
         b.clone_in_with_semantic_ids(allocator),
       )),
       Expression::TemplateLiteral(e) => {

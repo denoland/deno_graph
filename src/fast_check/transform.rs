@@ -1039,7 +1039,6 @@ impl<'a> FastCheckTransformer<'a> {
             false,
             false,
             false,
-            false,
             true,
             false,
             None,
@@ -1097,7 +1096,6 @@ impl<'a> FastCheckTransformer<'a> {
               n.key.clone_in_with_semantic_ids(self.allocator),
               Some(any_type_ann(self.allocator)),
               None,
-              n.computed,
               n.r#static,
               true,
               false,
@@ -1223,7 +1221,6 @@ impl<'a> FastCheckTransformer<'a> {
             n.key.clone_in_with_semantic_ids(self.allocator),
             Some(type_annotation),
             None,
-            n.computed,
             n.r#static,
             true,
             false,
@@ -1385,7 +1382,6 @@ impl<'a> FastCheckTransformer<'a> {
                 key,
                 type_annotation,
                 None,
-                false,
                 false,
                 true,
                 false,
@@ -2721,39 +2717,30 @@ fn is_ts_private_computed_class_element(m: &ClassElement) -> bool {
   // brackets, even when it is a literal
   match m {
     ClassElement::MethodDefinition(m) => {
-      m.accessibility == Some(TSAccessibility::Private)
-        && (m.computed || is_computed_property_key(&m.key))
+      m.accessibility == Some(TSAccessibility::Private) && m.key.is_computed()
     }
     ClassElement::AccessorProperty(a) => {
-      a.accessibility == Some(TSAccessibility::Private)
-        && (a.computed || is_computed_property_key(&a.key))
+      a.accessibility == Some(TSAccessibility::Private) && a.key.is_computed()
     }
     ClassElement::PropertyDefinition(p) => {
-      p.accessibility == Some(TSAccessibility::Private)
-        && (p.computed || is_computed_property_key(&p.key))
+      p.accessibility == Some(TSAccessibility::Private) && p.key.is_computed()
     }
     _ => false,
-  }
-}
-
-fn is_computed_property_key(key: &PropertyKey) -> bool {
-  match key {
-    PropertyKey::StaticIdentifier(_)
-    | PropertyKey::PrivateIdentifier(_)
-    // literal keys (`"a"`, `1`, `1n`) are statically known names
-    | PropertyKey::StringLiteral(_)
-    | PropertyKey::NumericLiteral(_)
-    | PropertyKey::BigIntLiteral(_) => false,
-    _ => key.is_expression(),
   }
 }
 
 fn property_key_to_string(key: &PropertyKey) -> Option<String> {
   match key {
     PropertyKey::StaticIdentifier(ident) => Some(ident.name.to_string()),
-    PropertyKey::StringLiteral(s) => Some(s.value.to_string_lossy()),
-    PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
-    PropertyKey::BigIntLiteral(n) => n.raw.as_ref().map(|r| r.to_string()),
+    PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+      Some(s.value.to_string_lossy())
+    }
+    PropertyKey::StaticNumericLiteral(n) | PropertyKey::NumericLiteral(n) => {
+      Some(n.value.to_string())
+    }
+    PropertyKey::StaticBigIntLiteral(n) | PropertyKey::BigIntLiteral(n) => {
+      n.raw.as_ref().map(|r| r.to_string())
+    }
     PropertyKey::PrivateIdentifier(p) => Some(p.name.to_string()),
     _ => None,
   }

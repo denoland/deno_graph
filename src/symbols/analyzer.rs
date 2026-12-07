@@ -614,9 +614,16 @@ impl<'a> SymbolNodeRef<'a> {
         PropertyKey::PrivateIdentifier(n) => {
           Some(Cow::Owned(format!("#{}", n.name)))
         }
-        PropertyKey::StringLiteral(n) => Some(n.value.to_str_lossy()),
-        PropertyKey::NumericLiteral(n) => Some(Cow::Owned(n.value.to_string())),
-        PropertyKey::BigIntLiteral(n) => Some(Cow::Owned(n.value.to_string())),
+        PropertyKey::StaticStringLiteral(n) | PropertyKey::StringLiteral(n) => {
+          Some(n.value.to_str_lossy())
+        }
+        PropertyKey::StaticNumericLiteral(n)
+        | PropertyKey::NumericLiteral(n) => {
+          Some(Cow::Owned(n.value.to_string()))
+        }
+        PropertyKey::StaticBigIntLiteral(n) | PropertyKey::BigIntLiteral(n) => {
+          Some(Cow::Owned(n.value.to_string()))
+        }
         // a computed key that is an identifier (ex. `[paramDesc]`) is named
         // after the identifier
         PropertyKey::Identifier(n) => Some(Cow::Borrowed(n.name.as_str())),

@@ -518,11 +518,11 @@ fn parse_ts_import_type_options(
     let ObjectPropertyKind::ObjectProperty(prop) = prop else {
       return ImportAttributes::Unknown;
     };
-    if prop.kind != PropertyKind::Init || prop.computed {
+    if prop.kind != PropertyKind::Init || prop.key.is_computed() {
       return ImportAttributes::Unknown;
     }
     let key = match &prop.key {
-      PropertyKey::StringLiteral(s) => s.value.to_string_lossy(),
+      PropertyKey::StaticStringLiteral(s) => s.value.to_string_lossy(),
       PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
       _ => return ImportAttributes::Unknown,
     };
@@ -562,11 +562,11 @@ fn parse_dynamic_import_attributes_from_expr(
     let ObjectPropertyKind::ObjectProperty(prop) = prop else {
       return ImportAttributes::Unknown;
     };
-    if prop.kind != PropertyKind::Init || prop.computed {
+    if prop.kind != PropertyKind::Init || prop.key.is_computed() {
       return ImportAttributes::Unknown;
     }
     let key = match &prop.key {
-      PropertyKey::StringLiteral(s) => s.value.to_string_lossy(),
+      PropertyKey::StaticStringLiteral(s) => s.value.to_string_lossy(),
       PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
       _ => return ImportAttributes::Unknown,
     };
@@ -602,11 +602,11 @@ fn parse_import_attributes_from_object_expr(
     let ObjectPropertyKind::ObjectProperty(prop) = prop else {
       return ImportAttributes::Unknown;
     };
-    if prop.kind != PropertyKind::Init || prop.computed {
+    if prop.kind != PropertyKind::Init || prop.key.is_computed() {
       return ImportAttributes::Unknown;
     }
     let key = match &prop.key {
-      PropertyKey::StringLiteral(s) => s.value.to_string_lossy(),
+      PropertyKey::StaticStringLiteral(s) => s.value.to_string_lossy(),
       PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
       _ => return ImportAttributes::Unknown,
     };
