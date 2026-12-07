@@ -90,7 +90,7 @@ use wasm::wasm_module_to_dts;
 pub struct Position {
   /// The 0-indexed line index.
   pub line: usize,
-  /// The 0-indexed character index.
+  /// The 0-indexed character index (counted in chars, not UTF-16 code units).
   pub character: usize,
 }
 
@@ -135,9 +135,10 @@ impl Position {
   ) -> Self {
     let line_index = text_info.line_index(byte_pos);
     let line_start = text_info.line_start(line_index);
-    let column_index = text_info.text_str()[line_start..byte_pos]
-      .encode_utf16()
-      .count();
+    // Note: this is the index in chars (Unicode scalar values) and not in
+    // UTF-16 code units, which is what deno_graph has always reported.
+    let column_index =
+      text_info.text_str()[line_start..byte_pos].chars().count();
     Self {
       line: line_index,
       character: column_index,
@@ -7115,6 +7116,16 @@ mod tests {
 
   use super::*;
   use url::Url;
+
+  #[cfg(feature = "swc")]
+  #[test]
+  fn test_position_from_byte_pos_counts_chars() {
+    // "😀" is 4 bytes, 2 UTF-16 code units and 1 char
+    let text = "a\nb😀c";
+    let text_info = deno_ast::SourceTextInfo::new(text.into());
+    let pos = Position::from_byte_pos(text.find('c').unwrap(), &text_info);
+    assert_eq!(pos, Position::new(1, 2));
+  }
 
   #[test]
   fn test_range_includes() {

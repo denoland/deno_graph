@@ -1,0 +1,472 @@
+~~ {"showIsScript":true} ~~
+# mod.ts
+import "./cts_import_equals.cts";
+import "./ts_import_equals.ts";
+import "./ts_export_import_equals.ts";
+import "./ts_export_equals.ts";
+import "./ts_no_module_syntax.ts";
+import "./ts_await_in_function.ts";
+import "./ts_top_level_await.ts";
+import "./ts_import_meta.ts";
+import "./ts_esm.ts";
+import "./ts_esm_then_import_equals.ts";
+import "./js_cjs.js";
+import "./js_esm.js";
+
+# cts_import_equals.cts
+import dep = require("./dep.cts");
+export = dep;
+
+# ts_import_equals.ts
+import dep = require("./dep.cts");
+console.log(dep);
+
+# ts_export_import_equals.ts
+export import dep = require("./dep.cts");
+
+# ts_export_equals.ts
+export = 1;
+
+# ts_no_module_syntax.ts
+console.log(1);
+
+# ts_await_in_function.ts
+async function f() {
+  await Promise.resolve();
+}
+f();
+
+# ts_top_level_await.ts
+await Promise.resolve();
+
+# ts_import_meta.ts
+console.log(import.meta.url);
+
+# ts_esm.ts
+export const a = 1;
+
+# ts_esm_then_import_equals.ts
+export {};
+import dep = require("./dep.cts");
+
+# js_cjs.js
+module.exports = require("./dep.cts");
+
+# js_esm.js
+export default 1;
+
+# dep.cts
+module.exports = {};
+
+# output
+{
+  "roots": [
+    "file:///mod.ts"
+  ],
+  "modules": [
+    {
+      "kind": "esm",
+      "dependencies": [
+        {
+          "specifier": "./dep.cts",
+          "code": {
+            "specifier": "file:///dep.cts",
+            "resolutionMode": "require",
+            "span": {
+              "start": {
+                "line": 0,
+                "character": 21
+              },
+              "end": {
+                "line": 0,
+                "character": 32
+              }
+            }
+          }
+        }
+      ],
+      "size": 49,
+      "mediaType": "Cts",
+      "specifier": "file:///cts_import_equals.cts"
+    },
+    {
+      "kind": "esm",
+      "size": 21,
+      "mediaType": "Cts",
+      "specifier": "file:///dep.cts"
+    },
+    {
+      "kind": "esm",
+      "dependencies": [
+        {
+          "specifier": "./dep.cts",
+          "code": {
+            "specifier": "file:///dep.cts",
+            "resolutionMode": "require",
+            "span": {
+              "start": {
+                "line": 0,
+                "character": 25
+              },
+              "end": {
+                "line": 0,
+                "character": 36
+              }
+            }
+          },
+          "isDynamic": true
+        }
+      ],
+      "size": 39,
+      "mediaType": "JavaScript",
+      "specifier": "file:///js_cjs.js"
+    },
+    {
+      "kind": "esm",
+      "size": 18,
+      "mediaType": "JavaScript",
+      "specifier": "file:///js_esm.js"
+    },
+    {
+      "kind": "esm",
+      "dependencies": [
+        {
+          "specifier": "./cts_import_equals.cts",
+          "code": {
+            "specifier": "file:///cts_import_equals.cts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 0,
+                "character": 7
+              },
+              "end": {
+                "line": 0,
+                "character": 32
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_import_equals.ts",
+          "code": {
+            "specifier": "file:///ts_import_equals.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 1,
+                "character": 7
+              },
+              "end": {
+                "line": 1,
+                "character": 30
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_export_import_equals.ts",
+          "code": {
+            "specifier": "file:///ts_export_import_equals.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 2,
+                "character": 7
+              },
+              "end": {
+                "line": 2,
+                "character": 37
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_export_equals.ts",
+          "code": {
+            "specifier": "file:///ts_export_equals.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 3,
+                "character": 7
+              },
+              "end": {
+                "line": 3,
+                "character": 30
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_no_module_syntax.ts",
+          "code": {
+            "specifier": "file:///ts_no_module_syntax.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 4,
+                "character": 7
+              },
+              "end": {
+                "line": 4,
+                "character": 33
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_await_in_function.ts",
+          "code": {
+            "specifier": "file:///ts_await_in_function.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 5,
+                "character": 7
+              },
+              "end": {
+                "line": 5,
+                "character": 34
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_top_level_await.ts",
+          "code": {
+            "specifier": "file:///ts_top_level_await.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 6,
+                "character": 7
+              },
+              "end": {
+                "line": 6,
+                "character": 32
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_import_meta.ts",
+          "code": {
+            "specifier": "file:///ts_import_meta.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 7,
+                "character": 7
+              },
+              "end": {
+                "line": 7,
+                "character": 28
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_esm.ts",
+          "code": {
+            "specifier": "file:///ts_esm.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 8,
+                "character": 7
+              },
+              "end": {
+                "line": 8,
+                "character": 20
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./ts_esm_then_import_equals.ts",
+          "code": {
+            "specifier": "file:///ts_esm_then_import_equals.ts",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 9,
+                "character": 7
+              },
+              "end": {
+                "line": 9,
+                "character": 39
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./js_cjs.js",
+          "code": {
+            "specifier": "file:///js_cjs.js",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 10,
+                "character": 7
+              },
+              "end": {
+                "line": 10,
+                "character": 20
+              }
+            }
+          }
+        },
+        {
+          "specifier": "./js_esm.js",
+          "code": {
+            "specifier": "file:///js_esm.js",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 11,
+                "character": 7
+              },
+              "end": {
+                "line": 11,
+                "character": 20
+              }
+            }
+          }
+        }
+      ],
+      "size": 379,
+      "mediaType": "TypeScript",
+      "specifier": "file:///mod.ts"
+    },
+    {
+      "kind": "esm",
+      "size": 55,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_await_in_function.ts"
+    },
+    {
+      "kind": "esm",
+      "size": 20,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_esm.ts"
+    },
+    {
+      "kind": "esm",
+      "dependencies": [
+        {
+          "specifier": "./dep.cts",
+          "code": {
+            "specifier": "file:///dep.cts",
+            "resolutionMode": "require",
+            "span": {
+              "start": {
+                "line": 1,
+                "character": 21
+              },
+              "end": {
+                "line": 1,
+                "character": 32
+              }
+            }
+          }
+        }
+      ],
+      "size": 46,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_esm_then_import_equals.ts"
+    },
+    {
+      "kind": "esm",
+      "size": 12,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_export_equals.ts"
+    },
+    {
+      "kind": "esm",
+      "dependencies": [
+        {
+          "specifier": "./dep.cts",
+          "code": {
+            "specifier": "file:///dep.cts",
+            "resolutionMode": "require",
+            "span": {
+              "start": {
+                "line": 0,
+                "character": 28
+              },
+              "end": {
+                "line": 0,
+                "character": 39
+              }
+            }
+          }
+        }
+      ],
+      "size": 42,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_export_import_equals.ts"
+    },
+    {
+      "kind": "esm",
+      "dependencies": [
+        {
+          "specifier": "./dep.cts",
+          "code": {
+            "specifier": "file:///dep.cts",
+            "resolutionMode": "require",
+            "span": {
+              "start": {
+                "line": 0,
+                "character": 21
+              },
+              "end": {
+                "line": 0,
+                "character": 32
+              }
+            }
+          }
+        }
+      ],
+      "size": 53,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_import_equals.ts"
+    },
+    {
+      "kind": "esm",
+      "size": 30,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_import_meta.ts"
+    },
+    {
+      "kind": "esm",
+      "size": 16,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_no_module_syntax.ts"
+    },
+    {
+      "kind": "esm",
+      "size": 25,
+      "mediaType": "TypeScript",
+      "specifier": "file:///ts_top_level_await.ts"
+    }
+  ],
+  "redirects": {}
+}
+
+is script: {
+  "file:///cts_import_equals.cts": true,
+  "file:///dep.cts": true,
+  "file:///js_cjs.js": true,
+  "file:///js_esm.js": false,
+  "file:///mod.ts": false,
+  "file:///ts_await_in_function.ts": true,
+  "file:///ts_esm.ts": false,
+  "file:///ts_esm_then_import_equals.ts": false,
+  "file:///ts_export_equals.ts": true,
+  "file:///ts_export_import_equals.ts": true,
+  "file:///ts_import_equals.ts": true,
+  "file:///ts_import_meta.ts": false,
+  "file:///ts_no_module_syntax.ts": true,
+  "file:///ts_top_level_await.ts": false
+}

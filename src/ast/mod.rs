@@ -130,6 +130,120 @@ pub struct ParserModuleAnalyzer<'a> {
   parser: &'a dyn EsParser,
 }
 
+/// Computes whether a program should be treated as a script (ex. CommonJS)
+/// rather than an ES module.
+///
+/// TypeScript files are always parsed as modules because they may contain
+/// `import x = require(...)`, so this inspects the code to determine whether
+/// it's really a script, in the same way deno_graph did when using swc:
+///
+/// - The first ES module import/export makes it a module, while the first
+///   `import x = ...` or `export = x` makes it a script.
+/// - Without any of those, it's a script unless it uses module-only syntax
+///   (top level await or `import.meta`).
+pub fn compute_is_script(media_type: MediaType, program: &Program<'_>) -> bool {
+  use deno_ast::oxc::ast::ast::Declaration;
+  use deno_ast::oxc::ast::ast::Statement;
+
+  if !media_type.is_typed() {
+    return program.source_type.is_script();
+  }
+
+  for stmt in &program.body {
+    match stmt {
+      Statement::ImportDeclaration(_)
+      | Statement::ExportNamedDeclaration(_)
+      | Statement::ExportFromDeclaration(_)
+      | Statement::ExportDefaultDeclaration(_)
+      | Statement::ExportAllDeclaration(_) => return false,
+      Statement::ExportDeclaration(decl) => {
+        // `export import x = require(...)` is CommonJS syntax
+        return matches!(
+          decl.declaration,
+          Declaration::TSImportEqualsDeclaration(_)
+        );
+      }
+      Statement::TSImportEqualsDeclaration(_)
+      | Statement::TSExportAssignment(_) => return true,
+      // `export as namespace x;` is type only
+      _ => {}
+    }
+  }
+
+  !has_module_only_syntax(program)
+}
+
+/// Gets whether the program uses top level await or `import.meta`.
+fn has_module_only_syntax(program: &Program<'_>) -> bool {
+  use deno_ast::oxc::ast::ast::*;
+  use deno_ast::oxc::ast_visit::Visit;
+  use deno_ast::oxc::ast_visit::walk;
+  use deno_ast::oxc::syntax::scope::ScopeFlags;
+
+  #[derive(Default)]
+  struct Finder {
+    function_depth: usize,
+    found: bool,
+  }
+
+  impl<'a> Visit<'a> for Finder {
+    fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
+      self.function_depth += 1;
+      walk::walk_function(self, func, flags);
+      self.function_depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(
+      &mut self,
+      expr: &ArrowFunctionExpression<'a>,
+    ) {
+      self.function_depth += 1;
+      walk::walk_arrow_function_expression(self, expr);
+      self.function_depth -= 1;
+    }
+
+    fn visit_await_expression(&mut self, expr: &AwaitExpression<'a>) {
+      if self.function_depth == 0 {
+        self.found = true;
+      } else {
+        walk::walk_await_expression(self, expr);
+      }
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &ForOfStatement<'a>) {
+      if stmt.r#await && self.function_depth == 0 {
+        self.found = true;
+      } else {
+        walk::walk_for_of_statement(self, stmt);
+      }
+    }
+
+    fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
+      if decl.kind == VariableDeclarationKind::AwaitUsing
+        && self.function_depth == 0
+      {
+        self.found = true;
+      } else {
+        walk::walk_variable_declaration(self, decl);
+      }
+    }
+
+    fn visit_import_meta(&mut self, _meta: &ImportMeta) {
+      self.found = true;
+    }
+
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+      if !self.found {
+        walk::walk_statement(self, stmt);
+      }
+    }
+  }
+
+  let mut finder = Finder::default();
+  finder.visit_program(program);
+  finder.found
+}
+
 impl<'a> ParserModuleAnalyzer<'a> {
   /// Creates a new module analyzer.
   pub fn new(parser: &'a dyn EsParser) -> Self {
@@ -156,7 +270,7 @@ impl<'a> ParserModuleAnalyzer<'a> {
     let leading_comments = get_program_leading_comments(program);
     let trailing_comments = get_program_trailing_comments(program);
     ModuleInfo {
-      is_script: program.source_type.is_script(),
+      is_script: compute_is_script(media_type, program),
       dependencies: analyze_dependencies(program, text_info, source_text),
       ts_references: analyze_ts_references(
         text_info,
@@ -1390,9 +1504,7 @@ import value2 = require("./b.js");
       )
       .unwrap();
     let module_info = ParserModuleAnalyzer::module_info(&parsed_source);
-    // OXC treats `export import ... = require(...)` as module syntax
-    // (has `export` keyword), whereas SWC treated it as script
-    assert!(!module_info.is_script);
+    assert!(module_info.is_script);
     let dependencies = module_info.dependencies;
     assert_eq!(dependencies.len(), 2);
   }

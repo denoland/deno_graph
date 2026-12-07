@@ -7,12 +7,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use deno_ast::EmitOptions;
 use deno_ast::JSStrExt;
 use deno_ast::MediaType;
 use deno_ast::ModuleSpecifier;
 use deno_ast::SourceTextInfo;
-use deno_ast::emit;
 use deno_ast::oxc::allocator::Allocator;
 use deno_ast::oxc::allocator::Box as OxcBox;
 use deno_ast::oxc::allocator::CloneIn;
@@ -98,89 +96,16 @@ impl<'a> CommentsMut<'a> {
     self.comments.retain(|c| c.attached_to != span.start);
   }
 
-  /// Re-anchor `@ts-ignore` / `@ts-expect-error` line comments that sit in an
-  /// interior position (e.g. inside a function's parameter list) to the start
-  /// of their enclosing top-level statement.
-  ///
-  /// `oxc_codegen` only emits comments at statement/declaration boundaries, so
-  /// an error-suppression directive written mid-signature would otherwise be
-  /// dropped and the error it was suppressing would resurface. The fast check
-  /// emit collapses signatures onto a single line, so hoisting the directive to
-  /// a leading comment of the statement still suppresses the same error.
-  pub fn reanchor_interior_ts_directives(
-    &mut self,
-    body: &[Statement<'a>],
-    param_spans: &[Span],
-    source_text: &str,
-  ) {
-    for c in self.comments.iter_mut() {
-      if c.kind != CommentKind::Line {
-        continue;
-      }
-      let content_span = c.content_span();
-      let text = source_text
-        [content_span.start as usize..content_span.end as usize]
-        .trim_start();
-      if !text.starts_with("@ts-ignore")
-        && !text.starts_with("@ts-expect-error")
-      {
-        continue;
-      }
-      // Only hoist directives that sit inside a function/method parameter
-      // list. `oxc_codegen` doesn't emit comments on parameters, and the
-      // emitted signature is collapsed onto a single line, so re-anchoring
-      // the directive to the enclosing top-level statement keeps it
-      // suppressing the same error. Directives elsewhere (e.g. on a class
-      // member spanning its own line) can't be safely hoisted this way, so
-      // they're left untouched.
-      if !param_spans
-        .iter()
-        .any(|p| c.span.start >= p.start && c.span.end <= p.end)
-      {
-        continue;
-      }
-      for stmt in body {
-        let span = stmt.span();
-        if c.span.start > span.start && c.span.end <= span.end {
-          c.attached_to = span.start;
-          break;
-        }
-      }
-    }
-  }
-
   pub fn into_comments(self) -> OxcVec<'a, Comment> {
     self.comments
   }
 }
 
-/// Collects the spans of every function/method parameter list in the program.
-/// Used to detect `@ts-*` directives written inside a signature, which
-/// `oxc_codegen` would otherwise drop (it doesn't emit comments on parameters).
-fn collect_formal_parameter_spans(program: &Program<'_>) -> Vec<Span> {
-  use deno_ast::oxc::ast::ast::FormalParameters;
-  use deno_ast::oxc::ast_visit::Visit;
-  use deno_ast::oxc::ast_visit::walk;
-
-  struct ParamSpanCollector {
-    spans: Vec<Span>,
-  }
-
-  impl<'a> Visit<'a> for ParamSpanCollector {
-    fn visit_formal_parameters(&mut self, params: &FormalParameters<'a>) {
-      self.spans.push(params.span);
-      walk::walk_formal_parameters(self, params);
-    }
-  }
-
-  let mut collector = ParamSpanCollector { spans: Vec::new() };
-  collector.visit_program(program);
-  collector.spans
-}
-
 #[derive(Debug, Clone)]
 pub struct FastCheckDtsModule {
   pub program_text: String,
+  /// Source map (JSON) from `program_text` back to the original module.
+  pub source_map: String,
   pub diagnostics: Vec<FastCheckDtsDiagnostic>,
 }
 
@@ -212,7 +137,7 @@ pub fn transform(
     public_ranges,
     options.should_error_on_first_diagnostic,
   );
-  let program = transformer.transform()?;
+  let mut program = transformer.transform()?;
   if !transformer.diagnostics.is_empty() {
     return Err(transformer.diagnostics);
   }
@@ -228,25 +153,8 @@ pub fn transform(
   );
 
   // now emit
-  let emitted_source = emit(
-    &program,
-    source_text,
-    specifier.as_str(),
-    &EmitOptions {
-      remove_comments: false,
-      source_map: deno_ast::SourceMapOption::Separate,
-      source_map_base: None,
-      source_map_file: None,
-      inline_sources: false,
-      ascii_only: false,
-    },
-  )
-  .map_err(|e| {
-    vec![FastCheckDiagnostic::Emit {
-      specifier: specifier.clone(),
-      inner: Arc::new(e),
-    }]
-  })?;
+  let emitted_source =
+    super::emit::emit_program(&allocator, &mut program, specifier.as_str());
   let emitted_text = emitted_source.text;
 
   let dts = if options.dts {
@@ -258,30 +166,16 @@ pub fn transform(
       es_module_info.scoping(),
     );
 
-    let dts_program = dts_transformer.transform(program);
-
-    let dts_emitted = emit(
-      &dts_program,
-      source_text,
+    let mut dts_program = dts_transformer.transform(program);
+    let dts_emitted = super::emit::emit_program(
+      &allocator,
+      &mut dts_program,
       specifier.as_str(),
-      &EmitOptions {
-        remove_comments: false,
-        source_map: deno_ast::SourceMapOption::None,
-        source_map_base: None,
-        source_map_file: None,
-        inline_sources: false,
-        ascii_only: false,
-      },
-    )
-    .map_err(|e| {
-      vec![FastCheckDiagnostic::Emit {
-        specifier: specifier.clone(),
-        inner: Arc::new(e),
-      }]
-    })?;
+    );
 
     Some(FastCheckDtsModule {
       program_text: dts_emitted.text,
+      source_map: dts_emitted.source_map,
       diagnostics: dts_transformer.diagnostics,
     })
   } else {
@@ -292,7 +186,7 @@ pub fn transform(
     module_info: module_info.into(),
     text: emitted_text.into(),
     dts,
-    source_map: emitted_source.source_map.unwrap().into(),
+    source_map: emitted_source.source_map.into(),
   })
 }
 
@@ -367,13 +261,6 @@ impl<'a> FastCheckTransformer<'a> {
     let new_body =
       self.transform_module_body(body_vec, &mut comments, is_ambient)?;
     program.body = OxcVec::from_iter_in(new_body, &self.allocator);
-    let param_spans =
-      collect_formal_parameter_spans(self.es_module_info.program());
-    comments.reanchor_interior_ts_directives(
-      &program.body,
-      &param_spans,
-      self.es_module_info.source_text(),
-    );
     program.comments = comments.into_comments();
     Ok(program)
   }

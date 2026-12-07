@@ -412,6 +412,7 @@ dependencies = [
  "log",
  "monch",
  "once_cell",
+ "oxc_sourcemap",
  "parking_lot",
  "pretty_assertions",
  "regex",

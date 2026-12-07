@@ -168,6 +168,20 @@ fn run_graph_test(test: &CollectedTest) {
     output_text.push_str(&format!("{:#?}", jsr_deps));
     output_text.push('\n');
   }
+  if spec.options.as_ref().is_some_and(|o| o.show_is_script) {
+    let is_script = result
+      .graph
+      .modules()
+      .filter_map(|m| m.js())
+      .map(|m| (m.specifier.as_str(), m.is_script))
+      .collect::<BTreeMap<_, _>>();
+    output_text.push_str(
+      "
+is script: ",
+    );
+    output_text.push_str(&serde_json::to_string_pretty(&is_script).unwrap());
+    output_text.push('\n');
+  }
   // now the fast check modules
   let fast_check_modules = result.graph.modules().filter_map(|module| {
     let module = module.js()?;
@@ -178,6 +192,15 @@ fn run_graph_test(test: &CollectedTest) {
     output_text.push_str(&format!("\nFast check {}:\n", module.specifier));
     match fast_check {
       deno_graph::FastCheckTypeModuleSlot::Module(fast_check) => {
+        let original = module.source.text.as_ref();
+        assert_source_map_valid(
+          original,
+          &fast_check.source,
+          &fast_check.source_map,
+        );
+        if let Some(dts) = &fast_check.dts {
+          assert_source_map_valid(original, &dts.program_text, &dts.source_map);
+        }
         output_text.push_str(&format!(
           "{}\n{}",
           indent(
@@ -345,6 +368,53 @@ pub struct SpecOptions {
   #[serde(default)]
   #[serde(skip_serializing_if = "is_false")]
   pub unstable_css_imports: bool,
+  /// Output whether each JS module is a script.
+  #[serde(default)]
+  #[serde(skip_serializing_if = "is_false")]
+  pub show_is_script: bool,
+}
+
+/// Asserts that every mapped identifier in the generated code points at the
+/// same identifier in the original source.
+fn assert_source_map_valid(original: &str, generated: &str, source_map: &str) {
+  fn word_at(text: &str, line: u32, utf16_col: u32) -> Option<&str> {
+    let line_text = text.split('\n').nth(line as usize)?;
+    let mut col = 0;
+    let mut start = None;
+    for (offset, ch) in line_text.char_indices() {
+      if col == utf16_col as usize {
+        start = Some(offset);
+        break;
+      }
+      col += ch.len_utf16();
+    }
+    let rest = &line_text[start?..];
+    let end = rest
+      .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+      .unwrap_or(rest.len());
+    Some(&rest[..end])
+  }
+
+  let map = oxc_sourcemap::SourceMap::from_json_string(source_map).unwrap();
+  for token in map.get_tokens() {
+    if token.get_name_id().is_none() {
+      continue;
+    }
+    // skip synthesized identifiers (ex. from string literal keys)
+    let Some(original_word) =
+      word_at(original, token.get_src_line(), token.get_src_col())
+        .filter(|w| !w.is_empty())
+    else {
+      continue;
+    };
+    let generated_word =
+      word_at(generated, token.get_dst_line(), token.get_dst_col());
+    assert_eq!(
+      generated_word,
+      Some(original_word),
+      "invalid mapping {token:?} in:\n{generated}\n\nsource map: {source_map}"
+    );
+  }
 }
 
 fn is_false(v: &bool) -> bool {

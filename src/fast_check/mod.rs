@@ -17,6 +17,7 @@ use deno_ast::diagnostics::DiagnosticSourceRange;
 use deno_ast::oxc::span::Span;
 
 mod cache;
+mod emit;
 mod helpers;
 mod range_finder;
 mod transform;
