@@ -349,7 +349,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 [[package]]
 name = "deno_ast"
 version = "0.53.3"
-source = "git+https://github.com/nathanwhit/deno_ast?branch=oxc-port#3180f68346e9cd7ffabd287c005bdcf168436cfe"
+source = "git+https://github.com/nathanwhit/deno_ast?branch=oxc-port#fd7a51ec72c508f83113f1ca22ad4b75e1e5fe36"
 dependencies = [
  "base64 0.22.1",
  "capacity_builder",
@@ -357,6 +357,7 @@ dependencies = [
  "deno_media_type",
  "deno_terminal",
  "oxc",
+ "oxc_sourcemap",
  "percent-encoding",
  "serde",
  "thiserror",
@@ -412,7 +413,6 @@ dependencies = [
  "log",
  "monch",
  "once_cell",
- "oxc_sourcemap",
  "parking_lot",
  "pretty_assertions",
  "regex",

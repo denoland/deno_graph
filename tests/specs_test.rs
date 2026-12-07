@@ -395,7 +395,8 @@ fn assert_source_map_valid(original: &str, generated: &str, source_map: &str) {
     Some(&rest[..end])
   }
 
-  let map = oxc_sourcemap::SourceMap::from_json_string(source_map).unwrap();
+  let map =
+    deno_ast::oxc::sourcemap::SourceMap::from_json_string(source_map).unwrap();
   for token in map.get_tokens() {
     if token.get_name_id().is_none() {
       continue;

@@ -30,8 +30,8 @@ use deno_ast::oxc::codegen::Codegen;
 use deno_ast::oxc::codegen::CodegenOptions;
 use deno_ast::oxc::codegen::CommentOptions;
 use deno_ast::oxc::codegen::IndentChar;
-use oxc_sourcemap::SourceMap;
-use oxc_sourcemap::Token;
+use deno_ast::oxc::sourcemap::SourceMap;
+use deno_ast::oxc::sourcemap::Token;
 
 pub struct FastCheckEmit {
   pub text: String,
