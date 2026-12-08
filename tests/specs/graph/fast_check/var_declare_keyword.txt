@@ -61,9 +61,8 @@ import 'jsr:@scope/a'
 Fast check https://jsr.io/@scope/a/1.0.0/mod.ts:
   {}
   declare const existsNominal: unique symbol;
-  export type Exists<F> = F & {
-    [existsNominal]: never;
-  };
+
+  export type Exists<F> = F & { [existsNominal]: never };
   --- DTS ---
   declare const existsNominal: unique symbol;
   export type Exists<F> = F & {

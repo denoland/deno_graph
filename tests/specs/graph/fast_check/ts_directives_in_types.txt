@@ -1,0 +1,150 @@
+# https://jsr.io/@scope/a/meta.json
+{"versions": { "1.0.0": {} } }
+
+# https://jsr.io/@scope/a/1.0.0_meta.json
+{ "exports": { ".": "./mod.ts" } }
+
+# https://jsr.io/@scope/a/1.0.0/mod.ts
+export interface Base<T extends "a"> { value: T; }
+export interface Derived<T extends "a" | "b">
+  extends Base<
+    // @ts-ignore T is wider than the constraint
+    T
+  > {}
+
+export class Impl<T extends "a" | "b">
+  implements Base<
+    // @ts-expect-error T is wider than the constraint
+    T
+  > {
+  value!: T;
+}
+
+export type Alias<
+  // @ts-ignore in type parameter list
+  T extends Base<string>,
+> = T;
+
+export type Lit = {
+  a: Base<
+    // @ts-ignore in type literal
+    "b"
+  >;
+};
+
+export type Union =
+  | string
+  // @ts-ignore in union
+  | Base<"b">;
+
+export function fn(
+  // @ts-ignore in params
+  a: Base<"b">,
+): void {}
+
+export function withBody(): number {
+  // @ts-ignore inside a removed body
+  return "a";
+}
+
+// @ts-ignore statement level
+export const value: Base<"b"> = { value: "b" };
+
+# mod.ts
+import 'jsr:@scope/a'
+
+# output
+{
+  "roots": [
+    "file:///mod.ts"
+  ],
+  "modules": [
+    {
+      "kind": "esm",
+      "dependencies": [
+        {
+          "specifier": "jsr:@scope/a",
+          "code": {
+            "specifier": "jsr:@scope/a",
+            "resolutionMode": "import",
+            "span": {
+              "start": {
+                "line": 0,
+                "character": 7
+              },
+              "end": {
+                "line": 0,
+                "character": 21
+              }
+            }
+          }
+        }
+      ],
+      "size": 22,
+      "mediaType": "TypeScript",
+      "specifier": "file:///mod.ts"
+    },
+    {
+      "kind": "esm",
+      "size": 807,
+      "mediaType": "TypeScript",
+      "specifier": "https://jsr.io/@scope/a/1.0.0/mod.ts"
+    }
+  ],
+  "redirects": {
+    "jsr:@scope/a": "https://jsr.io/@scope/a/1.0.0/mod.ts"
+  },
+  "packages": {
+    "@scope/a@*": "@scope/a@1.0.0"
+  }
+}
+
+Fast check https://jsr.io/@scope/a/1.0.0/mod.ts:
+  {}
+  export interface Base<T extends "a"> {
+    value: T;
+  }
+  export interface Derived<T extends "a" | "b"> extends Base<// @ts-ignore T is wider than the constraint
+  T> {}
+  export class Impl<T extends "a" | "b"> implements Base<// @ts-expect-error T is wider than the constraint
+  T> {
+    declare value: T;
+  }
+  export type Alias<// @ts-ignore in type parameter list
+  T extends Base<string>> = T;
+  export type Lit = {
+    a: Base<// @ts-ignore in type literal
+  "b">;
+  };
+  export type Union = string | // @ts-ignore in union
+  Base<"b">;
+  export function fn(// @ts-ignore in params
+  a: Base<"b">): void {}
+  export function withBody(): number {
+    return {} as never;
+  }
+  // @ts-ignore statement level
+  export const value: Base<"b"> = {} as never;
+  --- DTS ---
+  export interface Base<T extends "a"> {
+    value: T;
+  }
+  export interface Derived<T extends "a" | "b"> extends Base<// @ts-ignore T is wider than the constraint
+  T> {}
+  export declare class Impl<T extends "a" | "b"> implements Base<// @ts-expect-error T is wider than the constraint
+  T> {
+    value: T;
+  }
+  export type Alias<// @ts-ignore in type parameter list
+  T extends Base<string>> = T;
+  export type Lit = {
+    a: Base<// @ts-ignore in type literal
+  "b">;
+  };
+  export type Union = string | // @ts-ignore in union
+  Base<"b">;
+  export declare function fn(// @ts-ignore in params
+  a: Base<"b">): void;
+  export declare function withBody(): number;
+  // @ts-ignore statement level
+  export declare const value: Base<"b">;

@@ -1,25 +1,35 @@
+use deno_ast::ModuleSpecifier;
+use deno_ast::SourceTextInfo;
+use deno_ast::oxc::allocator::Allocator;
+use deno_ast::oxc::allocator::Box;
+use deno_ast::oxc::allocator::CloneIn;
+use deno_ast::oxc::allocator::Vec;
+use deno_ast::oxc::ast::ast::*;
+use deno_ast::oxc::ast::builder::AstBuilder;
+use deno_ast::oxc::semantic::Scoping;
+use deno_ast::oxc::span::GetSpan;
+use deno_ast::oxc::span::Ident;
+use deno_ast::oxc::span::SPAN;
+use deno_ast::oxc::span::Span;
+use deno_ast::oxc::syntax::operator::UnaryOperator;
 use std::collections::HashSet;
 
-use deno_ast::ModuleSpecifier;
-use deno_ast::SourceRange;
-use deno_ast::SourceRangedForSpanned;
-use deno_ast::SourceTextInfo;
-use deno_ast::swc::ast::*;
-use deno_ast::swc::common::DUMMY_SP;
-use deno_ast::swc::common::SyntaxContext;
-
 use super::FastCheckDiagnosticRange;
+use super::helpers::DeclMutabilityKind;
+use super::helpers::TSKeywordKind;
+use super::helpers::any_type_ann;
+use super::helpers::is_global_ident;
+use super::helpers::maybe_lit_to_ts_type;
+use super::helpers::new_ident;
+use super::helpers::object_freeze_call_arg;
+use super::helpers::tpl_to_ts_type;
+use super::helpers::ts_keyword_type;
+use super::helpers::ts_readonly;
+use super::helpers::ts_tuple_element;
+use super::helpers::type_ann;
 use super::range_finder::ModulePublicRanges;
-use super::swc_helpers::DeclMutabilityKind;
-use super::swc_helpers::any_type_ann;
-use super::swc_helpers::maybe_lit_to_ts_type;
-use super::swc_helpers::object_freeze_call_arg;
-use super::swc_helpers::tpl_to_ts_type;
-use super::swc_helpers::ts_keyword_type;
-use super::swc_helpers::ts_lit_type;
-use super::swc_helpers::ts_readonly;
-use super::swc_helpers::ts_tuple_element;
-use super::swc_helpers::type_ann;
+use crate::symbols::helpers::Id;
+use crate::symbols::helpers::ToId;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum FastCheckDtsDiagnostic {
@@ -63,13 +73,14 @@ impl FastCheckDtsDiagnostic {
   }
 }
 
-pub struct FastCheckDtsTransformer<'a> {
+pub struct FastCheckDtsTransformer<'a, 'b> {
+  allocator: &'a Allocator,
   id_counter: usize,
-  text_info: &'a SourceTextInfo,
-  public_ranges: &'a ModulePublicRanges,
-  pub diagnostics: Vec<FastCheckDtsDiagnostic>,
-  specifier: &'a ModuleSpecifier,
-  unresolved_context: SyntaxContext,
+  text_info: &'b SourceTextInfo,
+  public_ranges: &'b ModulePublicRanges,
+  pub diagnostics: std::vec::Vec<FastCheckDtsDiagnostic>,
+  specifier: &'b ModuleSpecifier,
+  scoping: Option<&'b Scoping>,
   /// Bindings that are known to have a non-widening inferable type, so
   /// referencing them via `typeof` in the emitted declaration is sound
   /// (function and class declarations, and consts that are explicitly
@@ -84,25 +95,31 @@ pub struct FastCheckDtsTransformer<'a> {
   is_top_level: bool,
 }
 
-impl<'a> FastCheckDtsTransformer<'a> {
+impl<'a, 'b> FastCheckDtsTransformer<'a, 'b> {
   pub fn new(
-    text_info: &'a SourceTextInfo,
-    public_ranges: &'a ModulePublicRanges,
-    specifier: &'a ModuleSpecifier,
-    unresolved_context: SyntaxContext,
+    allocator: &'a Allocator,
+    text_info: &'b SourceTextInfo,
+    public_ranges: &'b ModulePublicRanges,
+    specifier: &'b ModuleSpecifier,
+    scoping: Option<&'b Scoping>,
   ) -> Self {
     Self {
+      allocator,
       id_counter: 0,
       text_info,
       specifier,
       public_ranges,
       diagnostics: vec![],
-      unresolved_context,
+      scoping,
       typeof_safe_ids: HashSet::new(),
       non_generic_class_ids: HashSet::new(),
       array_typed_ids: HashSet::new(),
       is_top_level: true,
     }
+  }
+
+  fn builder(&self) -> AstBuilder<'a> {
+    AstBuilder::new(self.allocator)
   }
 
   fn gen_unique_name(&mut self) -> String {
@@ -114,10 +131,7 @@ impl<'a> FastCheckDtsTransformer<'a> {
     self.diagnostics.push(diagnostic)
   }
 
-  fn source_range_to_range(
-    &self,
-    range: SourceRange,
-  ) -> FastCheckDiagnosticRange {
+  fn source_range_to_range(&self, range: Span) -> FastCheckDiagnosticRange {
     FastCheckDiagnosticRange {
       specifier: self.specifier.clone(),
       text_info: self.text_info.clone(),
@@ -125,180 +139,206 @@ impl<'a> FastCheckDtsTransformer<'a> {
     }
   }
 
-  fn mark_diagnostic_unable_to_infer(&mut self, range: SourceRange) {
+  fn mark_diagnostic_unable_to_infer(&mut self, range: Span) {
     self.mark_diagnostic(FastCheckDtsDiagnostic::UnableToInferType {
       range: self.source_range_to_range(range),
     })
   }
 
-  fn mark_diagnostic_any_fallback(&mut self, range: SourceRange) {
+  fn mark_diagnostic_any_fallback(&mut self, range: Span) {
     self.mark_diagnostic(FastCheckDtsDiagnostic::UnableToInferTypeFallbackAny {
       range: self.source_range_to_range(range),
     })
   }
 
-  fn mark_diagnostic_unsupported_prop(&mut self, range: SourceRange) {
+  fn mark_diagnostic_unsupported_prop(&mut self, range: Span) {
     self.mark_diagnostic(FastCheckDtsDiagnostic::UnableToInferTypeFromProp {
       range: self.source_range_to_range(range),
     })
   }
 
-  pub fn transform(&mut self, program: Program) -> Program {
+  pub fn transform(&mut self, mut program: Program<'a>) -> Program<'a> {
     self.is_top_level = true;
-    match program {
-      Program::Module(mut module) => {
-        let prescanned_ids = prescan_module_ids(&module);
-        self.typeof_safe_ids = prescanned_ids.typeof_safe;
-        self.non_generic_class_ids = prescanned_ids.non_generic_classes;
-        self.array_typed_ids = prescanned_ids.array_typed;
-        let body = module.body;
-        module.body = self.transform_module_items(body);
-        Program::Module(module)
-      }
-      Program::Script(mut script) => {
-        script.body = script
-          .body
-          .into_iter()
-          .filter_map(|stmt| {
-            let new_stmt = self.transform_module_stmt(stmt)?;
-            Some(new_stmt)
-          })
-          .collect();
-        Program::Script(script)
-      }
-    }
+    let prescanned_ids = prescan_module_ids(&program, self.scoping);
+    self.typeof_safe_ids = prescanned_ids.typeof_safe;
+    self.non_generic_class_ids = prescanned_ids.non_generic_classes;
+    self.array_typed_ids = prescanned_ids.array_typed;
+    let body =
+      std::mem::replace(&mut program.body, Vec::new_in(&self.allocator));
+    program.body = self.transform_stmts(body);
+    program
   }
 
-  fn transform_module_items(
+  fn transform_stmts(
     &mut self,
-    body: Vec<ModuleItem>,
-  ) -> Vec<ModuleItem> {
-    let mut new_items: Vec<ModuleItem> = vec![];
+    body: Vec<'a, Statement<'a>>,
+  ) -> Vec<'a, Statement<'a>> {
+    let mut new_items: Vec<'a, Statement<'a>> = Vec::new_in(&self.allocator);
 
     for item in body {
       match item {
-        ModuleItem::ModuleDecl(module_decl) => match module_decl {
-          ModuleDecl::Import(_) => {
-            new_items.push(ModuleItem::ModuleDecl(module_decl));
+        Statement::ImportDeclaration(_) => {
+          new_items.push(item);
+        }
+        Statement::ExportDeclaration(export_decl) => {
+          if let Declaration::FunctionDeclaration(_) = &export_decl.declaration
+            && self.public_ranges.is_impl_with_overloads(&export_decl.span)
+          {
+            continue; // skip implementation signature
           }
-          ModuleDecl::ExportDecl(export_decl) => {
-            if let Decl::Fn(_) = &export_decl.decl
-              && self
-                .public_ranges
-                .is_impl_with_overloads(&export_decl.range())
-            {
-              continue; // skip implementation signature
-            }
 
-            match self.decl_to_type_decl(export_decl.decl.clone()) {
-              Some(decl) => {
-                new_items.push(ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(
-                  ExportDecl {
-                    decl,
-                    span: export_decl.span,
-                  },
-                )));
-              }
-              _ => self.mark_diagnostic(
-                FastCheckDtsDiagnostic::UnableToInferType {
-                  range: self.source_range_to_range(export_decl.range()),
-                },
-              ),
-            }
-          }
-          ModuleDecl::ExportDefaultDecl(export_decl) => {
-            let value = match export_decl.decl {
-              DefaultDecl::Class(mut class_expr) => {
-                class_expr.class.body =
-                  self.class_body_to_type(class_expr.class.body);
-                ExportDefaultDecl {
-                  span: export_decl.span,
-                  decl: DefaultDecl::Class(class_expr),
-                }
-              }
-              DefaultDecl::Fn(mut fn_expr) => {
-                if self
-                  .public_ranges
-                  .is_impl_with_overloads(&export_decl.span.range())
-                {
-                  continue; // skip implementation signature
-                }
-
-                fn_expr.function.body = None;
-                ExportDefaultDecl {
-                  span: export_decl.span,
-                  decl: DefaultDecl::Fn(fn_expr),
-                }
-              }
-              DefaultDecl::TsInterfaceDecl(_) => export_decl,
-            };
-
-            new_items.push(ModuleItem::ModuleDecl(
-              ModuleDecl::ExportDefaultDecl(value),
-            ))
-          }
-          ModuleDecl::ExportDefaultExpr(export_default_expr) => {
-            // a default export of an identifier can reference the
-            // declaration directly without an intermediate variable
-            if export_default_expr.expr.is_ident() {
-              new_items.push(ModuleItem::ModuleDecl(
-                ModuleDecl::ExportDefaultExpr(export_default_expr),
+          match self.decl_to_type_decl(
+            export_decl
+              .declaration
+              .clone_in_with_semantic_ids(self.allocator),
+          ) {
+            Some(new_decl) => {
+              new_items.push(Statement::new_export_declaration(
+                export_decl.span,
+                new_decl,
+                &AstBuilder::new(self.allocator),
               ));
-              continue;
             }
-            let name = self.gen_unique_name();
-            let name_ident =
-              Ident::new(name.into(), DUMMY_SP, SyntaxContext::default());
-            let type_ann = self
-              .expr_to_ts_type(*export_default_expr.expr.clone(), false, true)
-              .map(type_ann);
-
-            if let Some(type_ann) = type_ann {
-              new_items.push(ModuleItem::Stmt(Stmt::Decl(Decl::Var(
-                Box::new(VarDecl {
-                  span: DUMMY_SP,
-                  ctxt: Default::default(),
-                  kind: VarDeclKind::Const,
-                  declare: true,
-                  decls: vec![VarDeclarator {
-                    span: DUMMY_SP,
-                    name: Pat::Ident(BindingIdent {
-                      id: name_ident.clone(),
-                      type_ann: Some(type_ann),
-                    }),
-                    init: None,
-                    definite: false,
-                  }],
-                }),
-              ))));
-
-              new_items.push(ModuleItem::ModuleDecl(
-                ModuleDecl::ExportDefaultExpr(ExportDefaultExpr {
-                  span: export_default_expr.span,
-                  expr: Box::new(Expr::Ident(name_ident)),
-                }),
-              ))
-            } else {
-              new_items.push(ModuleItem::ModuleDecl(
-                ModuleDecl::ExportDefaultExpr(ExportDefaultExpr {
-                  span: export_default_expr.span,
-                  expr: export_default_expr.expr,
-                }),
-              ))
+            _ => {
+              self.mark_diagnostic(FastCheckDtsDiagnostic::UnableToInferType {
+                range: self.source_range_to_range(export_decl.span),
+              })
             }
           }
-          // Keep all these
-          ModuleDecl::TsImportEquals(_)
-          | ModuleDecl::TsNamespaceExport(_)
-          | ModuleDecl::TsExportAssignment(_)
-          | ModuleDecl::ExportNamed(_)
-          | ModuleDecl::ExportAll(_) => {
-            new_items.push(ModuleItem::ModuleDecl(module_decl));
+        }
+        // `export { foo }` and `export { foo } from "bar"` - keep as is
+        Statement::ExportNamedDeclaration(_)
+        | Statement::ExportFromDeclaration(_) => {
+          new_items.push(item);
+        }
+        Statement::ExportDefaultDeclaration(export_decl) => {
+          match &export_decl.declaration {
+            ExportDefaultDeclarationKind::ClassDeclaration(_) => {
+              let mut cloned =
+                export_decl.clone_in_with_semantic_ids(self.allocator);
+              if let ExportDefaultDeclarationKind::ClassDeclaration(
+                ref mut class_expr,
+              ) = cloned.declaration
+              {
+                class_expr.body = self.class_body_to_type(&class_expr.body);
+              }
+              new_items.push(Statement::ExportDefaultDeclaration(cloned));
+            }
+            ExportDefaultDeclarationKind::FunctionDeclaration(_) => {
+              if self.public_ranges.is_impl_with_overloads(&export_decl.span) {
+                continue; // skip implementation signature
+              }
+
+              let mut cloned =
+                export_decl.clone_in_with_semantic_ids(self.allocator);
+              if let ExportDefaultDeclarationKind::FunctionDeclaration(
+                ref mut fn_expr,
+              ) = cloned.declaration
+              {
+                fn_expr.body = None;
+              }
+              new_items.push(Statement::ExportDefaultDeclaration(cloned));
+            }
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {
+              new_items.push(Statement::ExportDefaultDeclaration(export_decl));
+            }
+            _ => {
+              // Expression variant - handle like ExportDefaultExpr.
+              // A default export of an identifier can reference the
+              // declaration directly without an intermediate variable.
+              if let ExportDefaultDeclarationKind::Identifier(_) =
+                &export_decl.declaration
+              {
+                new_items
+                  .push(Statement::ExportDefaultDeclaration(export_decl));
+                continue;
+              }
+              let expr = Some(
+                export_decl
+                  .declaration
+                  .clone_in_with_semantic_ids(self.allocator)
+                  .into_expression(),
+              );
+
+              if let Some(expr) = expr {
+                let name = self.gen_unique_name();
+                let name_ident = new_ident(self.allocator, &name);
+                let type_ann_opt = self
+                  .expr_to_ts_type(&expr, false, true)
+                  .map(|t| type_ann(self.allocator, t));
+
+                if let Some(ta) = type_ann_opt {
+                  // Create: declare const _dts_N: Type;
+                  let mut declarations = Vec::new_in(&self.allocator);
+                  declarations.push(VariableDeclarator::new(
+                    SPAN,
+                    BindingPattern::BindingIdentifier(Box::new_in(
+                      name_ident.clone_in_with_semantic_ids(self.allocator),
+                      &self.allocator,
+                    )),
+                    Some(ta),
+                    None,
+                    false,
+                    &AstBuilder::new(self.allocator),
+                  ));
+                  new_items.push(Statement::VariableDeclaration(Box::new_in(
+                    VariableDeclaration::new(
+                      SPAN,
+                      VariableDeclarationKind::Const,
+                      declarations,
+                      true,
+                      &AstBuilder::new(self.allocator),
+                    ),
+                    &self.allocator,
+                  )));
+
+                  // Create: export default _dts_N;
+                  new_items.push(Statement::ExportDefaultDeclaration(
+                    Box::new_in(
+                      ExportDefaultDeclaration::new(
+                        export_decl.span,
+                        ExportDefaultDeclarationKind::Identifier(Box::new_in(
+                          IdentifierReference::new(
+                            SPAN,
+                            Ident::from(self.allocator.alloc_str(&name)),
+                            &AstBuilder::new(self.allocator),
+                          ),
+                          &self.allocator,
+                        )),
+                        &AstBuilder::new(self.allocator),
+                      ),
+                      &self.allocator,
+                    ),
+                  ));
+                } else {
+                  // Re-emit with original expression
+                  let kind = ExportDefaultDeclarationKind::from(expr);
+                  new_items.push(Statement::ExportDefaultDeclaration(
+                    Box::new_in(
+                      ExportDefaultDeclaration::new(
+                        export_decl.span,
+                        kind,
+                        &AstBuilder::new(self.allocator),
+                      ),
+                      &self.allocator,
+                    ),
+                  ));
+                }
+              }
+            }
           }
-        },
-        ModuleItem::Stmt(stmt) => {
-          if let Some(new_stmt) = self.transform_module_stmt(stmt) {
-            new_items.push(ModuleItem::Stmt(new_stmt));
+        }
+        // Keep all these
+        Statement::TSImportEqualsDeclaration(_)
+        | Statement::TSNamespaceExportDeclaration(_)
+        | Statement::TSExportAssignment(_)
+        | Statement::ExportAllDeclaration(_) => {
+          new_items.push(item);
+        }
+        _ => {
+          // Regular statements and declarations
+          if let Some(new_stmt) = self.transform_module_stmt(item) {
+            new_items.push(new_stmt);
           }
         }
       }
@@ -307,388 +347,644 @@ impl<'a> FastCheckDtsTransformer<'a> {
     new_items
   }
 
-  fn transform_module_stmt(&mut self, stmt: Stmt) -> Option<Stmt> {
-    let Stmt::Decl(decl) = stmt else {
+  fn transform_module_stmt(
+    &mut self,
+    stmt: Statement<'a>,
+  ) -> Option<Statement<'a>> {
+    // Extract the declaration from a statement
+    if !stmt.is_declaration() {
       return None;
-    };
-    if let Decl::Fn(_) = &decl
-      && self.public_ranges.is_impl_with_overloads(&decl.range())
+    }
+    let decl = stmt.into_declaration();
+
+    if let Declaration::FunctionDeclaration(_) = &decl
+      && self.public_ranges.is_impl_with_overloads(&decl.span())
     {
       return None; // skip implementation signature
     }
-    match decl {
-      Decl::TsEnum(_)
-      | Decl::Class(_)
-      | Decl::Fn(_)
-      | Decl::Var(_)
-      | Decl::TsModule(_) => match self.decl_to_type_decl(decl.clone()) {
-        Some(decl) => Some(Stmt::Decl(decl)),
-        _ => {
-          self.mark_diagnostic_unable_to_infer(decl.range());
-          None
+
+    match &decl {
+      Declaration::VariableDeclaration(var_decl)
+        if matches!(
+          var_decl.kind,
+          VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
+        ) =>
+      {
+        Some(Statement::from(decl))
+      }
+      Declaration::TSEnumDeclaration(_)
+      | Declaration::ClassDeclaration(_)
+      | Declaration::FunctionDeclaration(_)
+      | Declaration::VariableDeclaration(_)
+      | Declaration::TSNamespaceDeclaration(_) => {
+        match self
+          .decl_to_type_decl(decl.clone_in_with_semantic_ids(self.allocator))
+        {
+          Some(new_decl) => Some(Statement::from(new_decl)),
+          _ => {
+            self.mark_diagnostic_unable_to_infer(decl.span());
+            None
+          }
         }
-      },
-      Decl::TsInterface(_) | Decl::TsTypeAlias(_) | Decl::Using(_) => {
-        Some(Stmt::Decl(decl))
+      }
+      Declaration::TSInterfaceDeclaration(_)
+      | Declaration::TSTypeAliasDeclaration(_)
+      | Declaration::TSGlobalDeclaration(_)
+      | Declaration::TSExternalModuleDeclaration(_)
+      | Declaration::TSImportEqualsDeclaration(_) => {
+        Some(Statement::from(decl))
       }
     }
   }
 
   fn expr_to_ts_type(
     &mut self,
-    expr: Expr,
+    expr: &Expression<'a>,
     as_const: bool,
     as_readonly: bool,
-  ) -> Option<TsType> {
+  ) -> Option<TSType<'a>> {
     match expr {
-      Expr::Array(arr) => {
-        let mut elem_types: Vec<TsTupleElement> = vec![];
+      Expression::ArrayExpression(arr) => {
+        let mut elem_types: std::vec::Vec<TSTupleElement<'a>> = vec![];
 
-        for elems in arr.elems {
-          if let Some(expr_or_spread) = elems {
-            if expr_or_spread.spread.is_some() {
+        for elem in &arr.elements {
+          match elem {
+            ArrayExpressionElement::Elision(_) => {
+              // TypeScript converts holey arrays to any
+              elem_types.push(ts_tuple_element(ts_keyword_type(
+                self.allocator,
+                TSKeywordKind::Any,
+              )));
+            }
+            ArrayExpressionElement::SpreadElement(spread) => {
               // tuple types support spreading array types, so a spread of
               // an identifier known to be array-typed can be represented
               // as `...typeof ident` and a spread of an array literal as a
               // rest of its tuple type
-              let rest_type = match &*expr_or_spread.expr {
-                Expr::Ident(ident)
-                  if self.array_typed_ids.contains(&ident.to_id()) =>
+              let rest_type = match &spread.argument {
+                Expression::Identifier(ident)
+                  if self
+                    .array_typed_ids
+                    .contains(&ident.to_id(self.scoping)) =>
                 {
-                  Some(TsType::TsTypeQuery(TsTypeQuery {
-                    span: DUMMY_SP,
-                    expr_name: TsTypeQueryExpr::TsEntityName(
-                      TsEntityName::Ident(ident.clone()),
+                  Some(TSType::new_ts_type_query(
+                    SPAN,
+                    TSTypeQueryExprName::new_identifier_reference(
+                      SPAN,
+                      ident.name,
+                      &self.builder(),
                     ),
-                    type_args: None,
-                  }))
+                    None,
+                    &self.builder(),
+                  ))
                 }
-                Expr::Array(_) => self.expr_to_ts_type(
-                  (*expr_or_spread.expr).clone(),
-                  as_const,
-                  false,
-                ),
+                Expression::ArrayExpression(_) => {
+                  self.expr_to_ts_type(&spread.argument, as_const, false)
+                }
                 _ => None,
               };
               match rest_type {
                 Some(rest_type) => {
-                  elem_types.push(ts_tuple_element(TsType::TsRestType(
-                    TsRestType {
-                      span: DUMMY_SP,
-                      type_ann: Box::new(rest_type),
-                    },
-                  )));
+                  elem_types.push(TSTupleElement::new_ts_rest_type(
+                    SPAN,
+                    rest_type,
+                    &self.builder(),
+                  ));
                 }
                 None => {
                   // give up on the whole array rather than emitting a
                   // tuple type that is missing elements
                   self.mark_diagnostic(
                     FastCheckDtsDiagnostic::UnableToInferTypeFromSpread {
-                      range: self.source_range_to_range(expr_or_spread.range()),
+                      range: self.source_range_to_range(spread.span),
                     },
                   );
                   return None;
                 }
               }
-            } else {
-              match self.expr_to_ts_type(
-                *expr_or_spread.expr.clone(),
-                as_const,
-                as_readonly,
-              ) {
-                Some(ts_expr) => {
-                  elem_types.push(ts_tuple_element(ts_expr));
-                }
-                _ => {
-                  // fall back to `any` for the element so the tuple
-                  // keeps the correct number of elements
-                  self.mark_diagnostic_unable_to_infer(expr_or_spread.range());
-                  elem_types.push(ts_tuple_element(ts_keyword_type(
-                    TsKeywordTypeKind::TsAnyKeyword,
-                  )));
+            }
+            _ => {
+              // Expression variants
+              if let Some(e) = elem.as_expression() {
+                match self.expr_to_ts_type(e, as_const, as_readonly) {
+                  Some(ts_expr) => {
+                    elem_types.push(ts_tuple_element(ts_expr));
+                  }
+                  _ => {
+                    // fall back to `any` for the element so the tuple
+                    // keeps the correct number of elements
+                    self.mark_diagnostic_unable_to_infer(e.span());
+                    elem_types.push(ts_tuple_element(ts_keyword_type(
+                      self.allocator,
+                      TSKeywordKind::Any,
+                    )));
+                  }
                 }
               }
             }
-          } else {
-            // TypeScript converts holey arrays to any
-            // Example: const a = [,,] -> const a = [any, any, any]
-            elem_types.push(ts_tuple_element(TsType::TsKeywordType(
-              TsKeywordType {
-                kind: TsKeywordTypeKind::TsAnyKeyword,
-                span: DUMMY_SP,
-              },
-            )))
           }
         }
 
-        let mut result = TsType::TsTupleType(TsTupleType {
-          span: arr.span,
-          elem_types,
-        });
+        let mut oxc_elem_types = Vec::new_in(&self.allocator);
+        for et in elem_types {
+          oxc_elem_types.push(et);
+        }
+
+        let mut result = TSType::TSTupleType(Box::new_in(
+          TSTupleType::new(
+            arr.span,
+            oxc_elem_types,
+            &AstBuilder::new(self.allocator),
+          ),
+          &self.allocator,
+        ));
 
         if as_readonly {
-          result = ts_readonly(result);
+          result = ts_readonly(self.allocator, result);
         }
         Some(result)
       }
-      Expr::Object(obj) => {
-        let mut members: Vec<TsTypeElement> = vec![];
+      Expression::ObjectExpression(obj) => {
+        let mut members: std::vec::Vec<TSSignature<'a>> = vec![];
 
-        // TODO: Prescan all object properties to know which ones
-        // have a getter or a setter. This allows us to apply
-        // TypeScript's `readonly` keyword accordingly.
-
-        for item in obj.props {
+        for item in &obj.properties {
           match item {
-            PropOrSpread::Prop(prop_box) => {
-              let prop = *prop_box;
-              match prop {
-                Prop::KeyValue(key_value) => {
-                  let (key, computed) = match key_value.key {
-                    PropName::Ident(ident_name) => (
-                      Expr::Ident(Ident {
-                        span: ident_name.span,
-                        ctxt: SyntaxContext::default(),
-                        sym: ident_name.sym,
-                        optional: false,
-                      }),
+            ObjectPropertyKind::ObjectProperty(prop) => {
+              if prop.shorthand {
+                // `{ ident }` - reference the binding's type via `typeof`
+                // when that is sound
+                let ts_type = match &prop.value {
+                  Expression::Identifier(ident) => {
+                    self.ident_to_ts_type(ident, as_const)
+                  }
+                  _ => None,
+                };
+                match ts_type {
+                  Some(ts_type) => {
+                    members.push(TSSignature::new_ts_property_signature(
+                      prop.span,
                       false,
-                    ),
-                    PropName::Str(str_prop) => {
-                      (Expr::Lit(Lit::Str(str_prop)), false)
-                    }
-                    PropName::Num(num) => (Expr::Lit(Lit::Num(num)), true),
-                    PropName::Computed(computed) => (*computed.expr, true),
-                    PropName::BigInt(big_int) => {
-                      (Expr::Lit(Lit::BigInt(big_int)), true)
-                    }
-                  };
-
-                  let value_range = key_value.value.range();
-                  let init_type = match self.expr_to_ts_type(
-                    *key_value.value,
-                    as_const,
-                    as_readonly,
-                  ) {
-                    Some(ts_type) => type_ann(ts_type),
-                    None => {
-                      self.mark_diagnostic_any_fallback(value_range);
-                      any_type_ann()
-                    }
-                  };
-
-                  members.push(TsTypeElement::TsPropertySignature(
-                    TsPropertySignature {
-                      span: DUMMY_SP,
-                      readonly: as_readonly,
-                      key: Box::new(key),
-                      computed,
-                      optional: false,
-                      type_ann: Some(init_type),
-                    },
-                  ));
-                }
-                Prop::Shorthand(ident) => {
-                  match self.ident_to_ts_type(&ident, as_const) {
-                    Some(ts_type) => {
-                      members.push(TsTypeElement::TsPropertySignature(
-                        TsPropertySignature {
-                          span: DUMMY_SP,
-                          readonly: as_readonly,
-                          key: Box::new(Expr::Ident(Ident {
-                            span: ident.span,
-                            ctxt: SyntaxContext::default(),
-                            sym: ident.sym,
-                            optional: false,
-                          })),
-                          computed: false,
-                          optional: false,
-                          type_ann: Some(type_ann(ts_type)),
-                        },
-                      ));
-                    }
-                    None => {
-                      self.mark_diagnostic_unsupported_prop(ident.range());
-                    }
+                      as_readonly,
+                      prop.key.clone_in_with_semantic_ids(self.allocator),
+                      Some(type_ann(self.allocator, ts_type)),
+                      &self.builder(),
+                    ));
+                  }
+                  None => {
+                    self.mark_diagnostic_unsupported_prop(prop.span);
                   }
                 }
-                Prop::Assign(_)
-                | Prop::Getter(_)
-                | Prop::Setter(_)
-                | Prop::Method(_) => {
-                  self.mark_diagnostic_unsupported_prop(prop.range());
-                }
+                continue;
               }
+
+              if prop.method {
+                // Convert method to TSMethodSignature
+                if let Expression::FunctionExpression(func) = &prop.value {
+                  let key = prop.key.clone_in_with_semantic_ids(self.allocator);
+                  let kind = match prop.kind {
+                    PropertyKind::Get => TSMethodSignatureKind::Get,
+                    PropertyKind::Set => TSMethodSignatureKind::Set,
+                    _ => TSMethodSignatureKind::Method,
+                  };
+                  members.push(TSSignature::TSMethodSignature(Box::new_in(
+                    TSMethodSignature::new(
+                      prop.span,
+                      key,
+                      false,
+                      kind,
+                      func
+                        .type_parameters
+                        .clone_in_with_semantic_ids(self.allocator),
+                      func
+                        .this_param
+                        .clone_in_with_semantic_ids(self.allocator),
+                      func.params.clone_in_with_semantic_ids(self.allocator),
+                      func
+                        .return_type
+                        .clone_in_with_semantic_ids(self.allocator),
+                      &AstBuilder::new(self.allocator),
+                    ),
+                    &self.allocator,
+                  )));
+                } else {
+                  self.mark_diagnostic_unsupported_prop(prop.span);
+                }
+                continue;
+              }
+
+              if prop.kind != PropertyKind::Init {
+                // getter/setter without method flag
+                self.mark_diagnostic_unsupported_prop(prop.span);
+                continue;
+              }
+
+              let key = prop.key.clone_in_with_semantic_ids(self.allocator);
+
+              let init_type = match self.expr_to_ts_type(
+                &prop.value,
+                as_const,
+                as_readonly,
+              ) {
+                Some(ts_type) => type_ann(self.allocator, ts_type),
+                None => {
+                  self.mark_diagnostic_any_fallback(prop.value.span());
+                  any_type_ann(self.allocator)
+                }
+              };
+
+              members.push(TSSignature::TSPropertySignature(Box::new_in(
+                TSPropertySignature::new(
+                  prop.span,
+                  false,
+                  as_readonly,
+                  key,
+                  Some(init_type),
+                  &AstBuilder::new(self.allocator),
+                ),
+                &self.allocator,
+              )));
             }
-            PropOrSpread::Spread(_) => self.mark_diagnostic(
-              FastCheckDtsDiagnostic::UnableToInferTypeFromSpread {
-                range: self.source_range_to_range(item.range()),
-              },
-            ),
+            ObjectPropertyKind::SpreadProperty(spread) => {
+              self.mark_diagnostic(
+                FastCheckDtsDiagnostic::UnableToInferTypeFromSpread {
+                  range: self.source_range_to_range(spread.span),
+                },
+              );
+            }
           }
         }
 
-        Some(TsType::TsTypeLit(TsTypeLit {
-          span: obj.span,
-          members,
-        }))
+        let mut oxc_members = Vec::new_in(&self.allocator);
+        for m in members {
+          oxc_members.push(m);
+        }
+
+        Some(TSType::TSTypeLiteral(Box::new_in(
+          TSTypeLiteral::new(
+            obj.span,
+            oxc_members,
+            &AstBuilder::new(self.allocator),
+          ),
+          &self.allocator,
+        )))
       }
-      Expr::Lit(lit) => maybe_lit_to_ts_type(
-        &lit,
+      Expression::BooleanLiteral(_)
+      | Expression::NullLiteral(_)
+      | Expression::NumericLiteral(_)
+      | Expression::BigIntLiteral(_)
+      | Expression::RegExpLiteral(_)
+      | Expression::StringLiteral(_) => maybe_lit_to_ts_type(
+        self.allocator,
+        expr,
         match as_const {
           true => DeclMutabilityKind::Const,
           false => DeclMutabilityKind::Mutable,
         },
       ),
-      Expr::TsConstAssertion(ts_const) => {
-        self.expr_to_ts_type(*ts_const.expr, true, true)
+      Expression::TSAsExpression(ts_as) => {
+        // Check if this is `as const` - OXC represents it as TSAsExpression
+        // with type_annotation being TSTypeReference("const")
+        if is_ts_const_type(&ts_as.type_annotation) {
+          return self.expr_to_ts_type(&ts_as.expression, true, true);
+        }
+        Some(
+          ts_as
+            .type_annotation
+            .clone_in_with_semantic_ids(self.allocator),
+        )
       }
-      Expr::TsSatisfies(satisifies) => {
-        self.expr_to_ts_type(*satisifies.expr, as_const, as_readonly)
+      Expression::TSSatisfiesExpression(satisfies) => {
+        self.expr_to_ts_type(&satisfies.expression, as_const, as_readonly)
       }
-      Expr::TsAs(ts_as) => Some(*ts_as.type_ann),
-      Expr::Fn(fn_expr) => {
+      Expression::TSTypeAssertion(ts_assertion) => {
+        // TsConstAssertion in SWC is TSTypeAssertion in OXC when
+        // the type is "const". Check if it's `as const`.
+        // Actually, OXC doesn't have a separate TsConstAssertion;
+        // `as const` is represented as TSAsExpression with type TSTypeReference("const").
+        // Let's just treat this as a type assertion and return the type.
+        Some(
+          ts_assertion
+            .type_annotation
+            .clone_in_with_semantic_ids(self.allocator),
+        )
+      }
+      Expression::FunctionExpression(fn_expr) => {
         let return_type = fn_expr
-          .function
           .return_type
-          .map_or(any_type_ann(), |val| val);
+          .as_ref()
+          .map(|val| val.clone_in_with_semantic_ids(self.allocator))
+          .unwrap_or_else(|| any_type_ann(self.allocator));
 
-        let params: Vec<TsFnParam> = fn_expr
-          .function
-          .params
-          .into_iter()
-          .filter_map(|param| self.pat_to_ts_fn_param(param.pat))
-          .collect();
+        let params = self.fn_params_to_ts_fn_params(&fn_expr.params);
 
-        Some(TsType::TsFnOrConstructorType(
-          TsFnOrConstructorType::TsFnType(TsFnType {
-            span: fn_expr.function.span,
+        Some(TSType::TSFunctionType(Box::new_in(
+          TSFunctionType::new(
+            fn_expr.span,
+            fn_expr
+              .type_parameters
+              .clone_in_with_semantic_ids(self.allocator),
+            None,
             params,
-            type_ann: return_type,
-            type_params: fn_expr.function.type_params,
-          }),
-        ))
+            return_type,
+            &AstBuilder::new(self.allocator),
+          ),
+          &self.allocator,
+        )))
       }
-      Expr::Arrow(arrow_expr) => {
-        let return_type =
-          arrow_expr.return_type.map_or(any_type_ann(), |val| val);
+      Expression::ArrowFunctionExpression(arrow_expr) => {
+        let return_type = arrow_expr
+          .return_type
+          .as_ref()
+          .map(|val| val.clone_in_with_semantic_ids(self.allocator))
+          .unwrap_or_else(|| any_type_ann(self.allocator));
 
-        let params = arrow_expr
-          .params
-          .into_iter()
-          .filter_map(|pat| self.pat_to_ts_fn_param(pat))
-          .collect();
+        let params = self.fn_params_to_ts_fn_params(&arrow_expr.params);
 
-        Some(TsType::TsFnOrConstructorType(
-          TsFnOrConstructorType::TsFnType(TsFnType {
-            span: arrow_expr.span,
+        Some(TSType::TSFunctionType(Box::new_in(
+          TSFunctionType::new(
+            arrow_expr.span,
+            arrow_expr
+              .type_parameters
+              .clone_in_with_semantic_ids(self.allocator),
+            None,
             params,
-            type_ann: return_type,
-            type_params: arrow_expr.type_params,
-          }),
-        ))
+            return_type,
+            &AstBuilder::new(self.allocator),
+          ),
+          &self.allocator,
+        )))
       }
-      Expr::Tpl(tpl) => Some(tpl_to_ts_type(
-        &tpl,
+      Expression::TemplateLiteral(tpl) => Some(tpl_to_ts_type(
+        self.allocator,
+        tpl,
         match as_const {
           true => DeclMutabilityKind::Const,
           false => DeclMutabilityKind::Mutable,
         },
       )),
-      Expr::Ident(ident) => self.ident_to_ts_type(&ident, as_const),
-      Expr::Unary(unary) => match (unary.op, &*unary.arg) {
-        (UnaryOp::Minus, Expr::Lit(Lit::Num(num))) => match as_const {
-          true => Some(ts_lit_type(TsLit::Number(Number {
-            span: num.span,
-            value: -num.value,
-            raw: None,
-          }))),
-          false => Some(ts_keyword_type(TsKeywordTypeKind::TsNumberKeyword)),
-        },
-        (UnaryOp::Minus, Expr::Lit(Lit::BigInt(bigint))) => match as_const {
-          true => Some(ts_lit_type(TsLit::BigInt(BigInt {
-            span: bigint.span,
-            value: Box::new(-(*bigint.value).clone()),
-            raw: None,
-          }))),
-          false => Some(ts_keyword_type(TsKeywordTypeKind::TsBigIntKeyword)),
-        },
-        _ => None,
-      },
-      Expr::Call(call_expr) => {
-        // `Object.freeze(expr)` returns `Readonly<T>` of its argument
-        let arg = object_freeze_call_arg(&call_expr, self.unresolved_context)?;
-        let inner_type =
-          self.expr_to_ts_type((*arg.expr).clone(), as_const, as_readonly)?;
-        readonly_of(inner_type)
+      Expression::Identifier(ident) => self.ident_to_ts_type(ident, as_const),
+      Expression::UnaryExpression(unary) => {
+        match (unary.operator, &unary.argument) {
+          (
+            UnaryOperator::UnaryNegation,
+            Expression::NumericLiteral(_) | Expression::BigIntLiteral(_),
+          ) => {
+            if as_const {
+              // `-1` is a valid literal type
+              Some(TSType::new_ts_literal_type(
+                unary.span,
+                TSLiteral::UnaryExpression(Box::new_in(
+                  unary.as_ref().clone_in_with_semantic_ids(self.allocator),
+                  &self.allocator,
+                )),
+                &self.builder(),
+              ))
+            } else {
+              let kind = match &unary.argument {
+                Expression::NumericLiteral(_) => TSKeywordKind::Number,
+                _ => TSKeywordKind::BigInt,
+              };
+              Some(ts_keyword_type(self.allocator, kind))
+            }
+          }
+          _ => None,
+        }
       }
-      Expr::New(new_expr) => {
+      Expression::CallExpression(call_expr) => {
+        // `Object.freeze(expr)` returns `Readonly<T>` of its argument
+        let arg = object_freeze_call_arg(call_expr, self.scoping)?;
+        let inner_type = self.expr_to_ts_type(arg, as_const, as_readonly)?;
+        readonly_of(self.allocator, inner_type)
+      }
+      Expression::NewExpression(new_expr) => {
         // `new SomeClass(...)` of a non-generic class declared in this
         // module has the class instance type
-        let ident = new_expr.callee.as_ident()?;
-        if new_expr.type_args.is_none()
-          && self.non_generic_class_ids.contains(&ident.to_id())
+        let Expression::Identifier(ident) = &new_expr.callee else {
+          return None;
+        };
+        if new_expr.type_arguments.is_none()
+          && self
+            .non_generic_class_ids
+            .contains(&ident.to_id(self.scoping))
         {
-          Some(TsType::TsTypeRef(TsTypeRef {
-            span: DUMMY_SP,
-            type_name: TsEntityName::Ident(ident.clone()),
-            type_params: None,
-          }))
+          Some(TSType::new_ts_type_reference(
+            SPAN,
+            TSTypeName::new_identifier_reference(
+              SPAN,
+              ident.name,
+              &self.builder(),
+            ),
+            None,
+            &self.builder(),
+          ))
         } else {
           None
         }
       }
       // Since fast check requires explicit type annotations these
       // can be dropped as they are not part of an export declaration
-      Expr::This(_)
-      | Expr::Update(_)
-      | Expr::Bin(_)
-      | Expr::Assign(_)
-      | Expr::Member(_)
-      | Expr::SuperProp(_)
-      | Expr::Cond(_)
-      | Expr::Seq(_)
-      | Expr::TaggedTpl(_)
-      | Expr::Class(_)
-      | Expr::Yield(_)
-      | Expr::MetaProp(_)
-      | Expr::Await(_)
-      | Expr::Paren(_)
-      | Expr::JSXMember(_)
-      | Expr::JSXNamespacedName(_)
-      | Expr::JSXEmpty(_)
-      | Expr::JSXElement(_)
-      | Expr::JSXFragment(_)
-      | Expr::TsTypeAssertion(_)
-      | Expr::TsNonNull(_)
-      | Expr::TsInstantiation(_)
-      | Expr::PrivateName(_)
-      | Expr::OptChain(_)
-      | Expr::Invalid(_) => None,
+      Expression::ThisExpression(_)
+      | Expression::UpdateExpression(_)
+      | Expression::BinaryExpression(_)
+      | Expression::AssignmentExpression(_)
+      | Expression::ConditionalExpression(_)
+      | Expression::SequenceExpression(_)
+      | Expression::TaggedTemplateExpression(_) => None,
+      Expression::ClassExpression(class_expr) => {
+        // Convert class expression to a type representing the class constructor.
+        // Produces: { new(...): { members... }; } plus static members at top level.
+        let body = self.class_body_to_type(&class_expr.body);
+
+        // Build instance type from non-static, non-constructor members
+        let mut instance_members: std::vec::Vec<TSSignature<'a>> =
+          std::vec::Vec::new();
+        for member in &body.body {
+          match member {
+            ClassElement::MethodDefinition(method) => {
+              if method.r#static
+                || method.kind == MethodDefinitionKind::Constructor
+              {
+                continue;
+              }
+              let kind = match method.kind {
+                MethodDefinitionKind::Get => TSMethodSignatureKind::Get,
+                MethodDefinitionKind::Set => TSMethodSignatureKind::Set,
+                _ => TSMethodSignatureKind::Method,
+              };
+              instance_members.push(TSSignature::TSMethodSignature(
+                Box::new_in(
+                  TSMethodSignature::new(
+                    SPAN,
+                    method.key.clone_in_with_semantic_ids(self.allocator),
+                    method.optional,
+                    kind,
+                    method
+                      .value
+                      .type_parameters
+                      .clone_in_with_semantic_ids(self.allocator),
+                    method
+                      .value
+                      .this_param
+                      .clone_in_with_semantic_ids(self.allocator),
+                    method
+                      .value
+                      .params
+                      .clone_in_with_semantic_ids(self.allocator),
+                    method
+                      .value
+                      .return_type
+                      .clone_in_with_semantic_ids(self.allocator),
+                    &AstBuilder::new(self.allocator),
+                  ),
+                  &self.allocator,
+                ),
+              ));
+            }
+            ClassElement::PropertyDefinition(prop) => {
+              if prop.r#static {
+                continue;
+              }
+              instance_members.push(TSSignature::TSPropertySignature(
+                Box::new_in(
+                  TSPropertySignature::new(
+                    SPAN,
+                    prop.optional,
+                    prop.readonly,
+                    prop.key.clone_in_with_semantic_ids(self.allocator),
+                    prop
+                      .type_annotation
+                      .clone_in_with_semantic_ids(self.allocator),
+                    &AstBuilder::new(self.allocator),
+                  ),
+                  &self.allocator,
+                ),
+              ));
+            }
+            _ => {}
+          }
+        }
+
+        // Build the instance type literal
+        let mut oxc_instance_members = Vec::new_in(&self.allocator);
+        for m in instance_members {
+          oxc_instance_members.push(m);
+        }
+        let instance_type = TSType::TSTypeLiteral(Box::new_in(
+          TSTypeLiteral::new(
+            SPAN,
+            oxc_instance_members,
+            &AstBuilder::new(self.allocator),
+          ),
+          &self.allocator,
+        ));
+
+        // Find constructor params
+        let ctor_params = body.body.iter().find_map(|m| {
+          if let ClassElement::MethodDefinition(method) = m
+            && method.kind == MethodDefinitionKind::Constructor
+          {
+            return Some(
+              method
+                .value
+                .params
+                .clone_in_with_semantic_ids(self.allocator),
+            );
+          }
+          None
+        });
+
+        // Build: { new(...): InstanceType }
+        let mut top_members = Vec::new_in(&self.allocator);
+        top_members.push(TSSignature::TSConstructSignatureDeclaration(
+          Box::new_in(
+            TSConstructSignatureDeclaration::new(
+              SPAN,
+              class_expr
+                .type_parameters
+                .clone_in_with_semantic_ids(self.allocator),
+              ctor_params.unwrap_or_else(|| {
+                Box::new_in(
+                  FormalParameters::new(
+                    SPAN,
+                    FormalParameterKind::Signature,
+                    Vec::new_in(&self.allocator),
+                    None,
+                    &AstBuilder::new(self.allocator),
+                  ),
+                  &self.allocator,
+                )
+              }),
+              Some(type_ann(self.allocator, instance_type)),
+              &AstBuilder::new(self.allocator),
+            ),
+            &self.allocator,
+          ),
+        ));
+
+        Some(TSType::TSTypeLiteral(Box::new_in(
+          TSTypeLiteral::new(
+            SPAN,
+            top_members,
+            &AstBuilder::new(self.allocator),
+          ),
+          &self.allocator,
+        )))
+      }
+      Expression::YieldExpression(_)
+      | Expression::ImportMeta(_)
+      | Expression::NewTarget(_)
+      | Expression::AwaitExpression(_)
+      | Expression::ParenthesizedExpression(_)
+      | Expression::JSXElement(_)
+      | Expression::JSXFragment(_)
+      | Expression::TSNonNullExpression(_)
+      | Expression::TSInstantiationExpression(_)
+      | Expression::PrivateInExpression(_)
+      | Expression::Super(_)
+      | Expression::LogicalExpression(_)
+      | Expression::ImportExpression(_)
+      | Expression::ChainExpression(_)
+      | Expression::V8IntrinsicExpression(_)
+      | Expression::ComputedMemberExpression(_)
+      | Expression::StaticMemberExpression(_)
+      | Expression::PrivateFieldExpression(_) => None,
     }
   }
 
-  fn decl_to_type_decl(&mut self, decl: Decl) -> Option<Decl> {
+  fn decl_to_type_decl(
+    &mut self,
+    decl: Declaration<'a>,
+  ) -> Option<Declaration<'a>> {
     let is_declare = self.is_top_level;
     match decl {
-      Decl::Class(mut class_decl) => {
-        class_decl.class.body = self.class_body_to_type(class_decl.class.body);
+      Declaration::ClassDeclaration(mut class_decl) => {
+        class_decl.body = self.class_body_to_type(&class_decl.body);
         class_decl.declare = is_declare;
-        Some(Decl::Class(class_decl))
+        Some(Declaration::ClassDeclaration(class_decl))
       }
-      Decl::Fn(mut fn_decl) => {
-        fn_decl.function.body = None;
+      Declaration::FunctionDeclaration(mut fn_decl) => {
+        fn_decl.body = None;
         fn_decl.declare = is_declare;
 
-        self.handle_func_params(&mut fn_decl.function.params);
-        Some(Decl::Fn(fn_decl))
+        self.handle_func_params(&mut fn_decl.params);
+        Some(Declaration::FunctionDeclaration(fn_decl))
       }
-      Decl::Var(mut var_decl) => {
+      Declaration::VariableDeclaration(mut var_decl) => {
+        if matches!(
+          var_decl.kind,
+          VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
+        ) {
+          self.mark_diagnostic(FastCheckDtsDiagnostic::UnsupportedUsing {
+            range: self.source_range_to_range(var_decl.span),
+          });
+          return None;
+        }
+
         var_decl.declare = is_declare;
 
-        for decl in &mut var_decl.decls {
-          if let Pat::Ident(ident) = &mut decl.name {
-            if ident.type_ann.is_some() {
+        for decl in var_decl.declarations.iter_mut() {
+          if let BindingPattern::BindingIdentifier(ident) = &mut decl.id {
+            if decl.type_annotation.is_some() {
               decl.init = None;
               continue;
             }
@@ -696,245 +992,201 @@ impl<'a> FastCheckDtsTransformer<'a> {
             let ts_type = decl
               .init
               .as_ref()
-              .and_then(|init_box| {
-                let init = *init_box.clone();
-                self.expr_to_ts_type(init, false, true)
-              })
-              .map(type_ann)
+              .and_then(|init| self.expr_to_ts_type(init, false, true))
+              .map(|t| type_ann(self.allocator, t))
               .or_else(|| {
-                self.mark_diagnostic_any_fallback(ident.range());
-                Some(any_type_ann())
+                self.mark_diagnostic_any_fallback(ident.span);
+                Some(any_type_ann(self.allocator))
               });
-            ident.type_ann = ts_type;
+            decl.type_annotation = ts_type;
           } else {
-            self.mark_diagnostic_unable_to_infer(decl.range());
+            self.mark_diagnostic_unable_to_infer(decl.span);
           }
 
           decl.init = None;
         }
 
-        Some(Decl::Var(var_decl))
+        Some(Declaration::VariableDeclaration(var_decl))
       }
-      Decl::TsEnum(mut ts_enum) => {
+      Declaration::TSEnumDeclaration(mut ts_enum) => {
         ts_enum.declare = is_declare;
 
-        for member in &mut ts_enum.members {
-          if let Some(init) = &member.init {
-            // Support for expressions is limited in enums,
-            // see https://www.typescriptlang.org/docs/handbook/enums.html
-            member.init = if self.valid_enum_init_expr(*init.clone()) {
-              Some(init.clone())
+        for member in ts_enum.body.members.iter_mut() {
+          if let Some(init) = &member.initializer {
+            // Support for expressions is limited in enums
+            member.initializer = if self.valid_enum_init_expr(init) {
+              Some(init.clone_in_with_semantic_ids(self.allocator))
             } else {
               None
             };
           }
         }
 
-        Some(Decl::TsEnum(ts_enum))
+        Some(Declaration::TSEnumDeclaration(ts_enum))
       }
-      Decl::TsModule(mut ts_module) => {
+      Declaration::TSNamespaceDeclaration(mut ts_module) => {
         ts_module.declare = is_declare;
-
-        match ts_module.body.clone() {
-          Some(body) => {
-            ts_module.body = Some(self.transform_ts_ns_body(body));
-
-            Some(Decl::TsModule(ts_module))
-          }
-          _ => Some(Decl::TsModule(ts_module)),
-        }
+        self.transform_ts_ns_body(&mut ts_module.body);
+        Some(Declaration::TSNamespaceDeclaration(ts_module))
       }
-      Decl::TsInterface(_) | Decl::TsTypeAlias(_) => Some(decl),
-      Decl::Using(_) => {
-        self.mark_diagnostic(FastCheckDtsDiagnostic::UnsupportedUsing {
-          range: self.source_range_to_range(decl.range()),
-        });
-        None
-      }
+      Declaration::TSInterfaceDeclaration(_)
+      | Declaration::TSTypeAliasDeclaration(_) => Some(decl),
+      Declaration::TSGlobalDeclaration(_)
+      | Declaration::TSExternalModuleDeclaration(_)
+      | Declaration::TSImportEqualsDeclaration(_) => Some(decl),
     }
   }
 
-  fn transform_ts_ns_body(&mut self, ns: TsNamespaceBody) -> TsNamespaceBody {
+  fn transform_ts_ns_body(&mut self, ns: &mut TSNamespaceDeclarationBody<'a>) {
     let original_is_top_level = self.is_top_level;
     self.is_top_level = false;
-    let body = match ns {
-      TsNamespaceBody::TsModuleBlock(mut ts_module_block) => {
-        ts_module_block.body =
-          self.transform_module_items(ts_module_block.body);
-        TsNamespaceBody::TsModuleBlock(ts_module_block)
+    match ns {
+      TSNamespaceDeclarationBody::TSModuleBlock(ts_module_block) => {
+        let stmts = std::mem::replace(
+          &mut ts_module_block.body,
+          Vec::new_in(&self.allocator),
+        );
+        ts_module_block.body = self.transform_stmts(stmts);
       }
-      TsNamespaceBody::TsNamespaceDecl(ts_ns) => {
-        self.transform_ts_ns_body(*ts_ns.body)
+      TSNamespaceDeclarationBody::TSNamespaceDeclaration(ts_ns) => {
+        self.transform_ts_ns_body(&mut ts_ns.body);
       }
-    };
+    }
     self.is_top_level = original_is_top_level;
-    body
   }
 
   // Support for expressions is limited in enums,
   // see https://www.typescriptlang.org/docs/handbook/enums.html
-  fn valid_enum_init_expr(&mut self, expr: Expr) -> bool {
+  fn valid_enum_init_expr(&mut self, expr: &Expression<'a>) -> bool {
     match expr {
-      Expr::Bin(bin_expr) => {
-        if !self.valid_enum_init_expr(*bin_expr.left) {
+      Expression::BinaryExpression(bin_expr) => {
+        if !self.valid_enum_init_expr(&bin_expr.left) {
           false
         } else {
-          self.valid_enum_init_expr(*bin_expr.right)
+          self.valid_enum_init_expr(&bin_expr.right)
         }
       }
-
-      Expr::Member(member_expr) => self.valid_enum_init_expr(*member_expr.obj),
-      Expr::OptChain(opt_expr) => match *opt_expr.base {
-        OptChainBase::Member(member_expr) => {
-          self.valid_enum_init_expr(Expr::Member(member_expr))
+      Expression::StaticMemberExpression(member_expr) => {
+        self.valid_enum_init_expr(&member_expr.object)
+      }
+      Expression::ComputedMemberExpression(member_expr) => {
+        self.valid_enum_init_expr(&member_expr.object)
+      }
+      Expression::ChainExpression(chain_expr) => match &chain_expr.expression {
+        ChainElement::StaticMemberExpression(member_expr) => {
+          self.valid_enum_init_expr(&member_expr.object)
         }
-        OptChainBase::Call(_) => false,
+        ChainElement::ComputedMemberExpression(member_expr) => {
+          self.valid_enum_init_expr(&member_expr.object)
+        }
+        ChainElement::PrivateFieldExpression(member_expr) => {
+          self.valid_enum_init_expr(&member_expr.object)
+        }
+        ChainElement::CallExpression(_)
+        | ChainElement::TSNonNullExpression(_) => false,
       },
       // TS does infer the type of identifiers
-      Expr::Ident(_) => true,
-      Expr::Lit(lit) => match lit {
-        Lit::Num(_) | Lit::Str(_) => true,
-        Lit::Bool(_)
-        | Lit::Null(_)
-        | Lit::BigInt(_)
-        | Lit::Regex(_)
-        | Lit::JSXText(_) => false,
-      },
-      Expr::Tpl(tpl_expr) => {
-        for expr in tpl_expr.exprs {
-          if !self.valid_enum_init_expr(*expr) {
+      Expression::Identifier(_) => true,
+      Expression::NumericLiteral(_) | Expression::StringLiteral(_) => true,
+      Expression::BooleanLiteral(_)
+      | Expression::NullLiteral(_)
+      | Expression::BigIntLiteral(_)
+      | Expression::RegExpLiteral(_) => false,
+      Expression::TemplateLiteral(tpl_expr) => {
+        for expr in &tpl_expr.expressions {
+          if !self.valid_enum_init_expr(expr) {
             return false;
           }
         }
         true
       }
-
-      Expr::Paren(paren_expr) => self.valid_enum_init_expr(*paren_expr.expr),
-
-      Expr::TsTypeAssertion(ts_ass) => {
+      Expression::ParenthesizedExpression(paren_expr) => {
+        self.valid_enum_init_expr(&paren_expr.expression)
+      }
+      Expression::TSTypeAssertion(ts_ass) => {
         // Only assertions to number are allowed for computed
         // enum members.
-        match *ts_ass.type_ann {
-          TsType::TsLitType(ts_lit) => match ts_lit.lit {
-            TsLit::Number(_) => true,
-            TsLit::Str(_)
-            | TsLit::Bool(_)
-            | TsLit::BigInt(_)
-            | TsLit::Tpl(_) => false,
-          },
-          TsType::TsKeywordType(_)
-          | TsType::TsThisType(_)
-          | TsType::TsFnOrConstructorType(_)
-          | TsType::TsTypeRef(_)
-          | TsType::TsTypeQuery(_)
-          | TsType::TsTypeLit(_)
-          | TsType::TsArrayType(_)
-          | TsType::TsTupleType(_)
-          | TsType::TsOptionalType(_)
-          | TsType::TsRestType(_)
-          | TsType::TsUnionOrIntersectionType(_)
-          | TsType::TsConditionalType(_)
-          | TsType::TsInferType(_)
-          | TsType::TsParenthesizedType(_)
-          | TsType::TsTypeOperator(_)
-          | TsType::TsIndexedAccessType(_)
-          | TsType::TsMappedType(_)
-          | TsType::TsTypePredicate(_)
-          | TsType::TsImportType(_) => false,
-        }
+        self.valid_enum_ts_type(&ts_ass.type_annotation)
+      }
+      Expression::TSAsExpression(ts_as) => {
+        self.valid_enum_ts_type(&ts_as.type_annotation)
       }
 
-      Expr::TsAs(ts_as) => self.valid_enum_ts_type(*ts_as.type_ann),
-
-      // These are not valid as enum member initializer and
-      // TS will throw a type error. For declaration generation
-      // they will be dropped in TS so we do that too.
-      Expr::TsInstantiation(_)
-      | Expr::Call(_)
-      | Expr::Update(_)
-      | Expr::PrivateName(_)
-      | Expr::TsSatisfies(_)
-      | Expr::TsNonNull(_)
-      | Expr::TsConstAssertion(_)
-      | Expr::Cond(_)
-      | Expr::Seq(_)
-      | Expr::TaggedTpl(_)
-      | Expr::Object(_)
-      | Expr::Array(_)
-      | Expr::Arrow(_)
-      | Expr::Class(_)
-      | Expr::Await(_)
-      | Expr::MetaProp(_)
-      | Expr::New(_)
-      | Expr::JSXMember(_)
-      | Expr::JSXNamespacedName(_)
-      | Expr::JSXEmpty(_)
-      | Expr::JSXElement(_)
-      | Expr::JSXFragment(_)
-      | Expr::Unary(_)
-      | Expr::Assign(_)
-      | Expr::Yield(_)
-      | Expr::SuperProp(_)
-      | Expr::Fn(_)
-      | Expr::This(_)
-      | Expr::Invalid(_) => false,
+      // These are not valid as enum member initializer
+      Expression::TSInstantiationExpression(_)
+      | Expression::CallExpression(_)
+      | Expression::UpdateExpression(_)
+      | Expression::PrivateInExpression(_)
+      | Expression::TSSatisfiesExpression(_)
+      | Expression::TSNonNullExpression(_)
+      | Expression::ConditionalExpression(_)
+      | Expression::SequenceExpression(_)
+      | Expression::TaggedTemplateExpression(_)
+      | Expression::ObjectExpression(_)
+      | Expression::ArrayExpression(_)
+      | Expression::ArrowFunctionExpression(_)
+      | Expression::ClassExpression(_)
+      | Expression::AwaitExpression(_)
+      | Expression::ImportMeta(_)
+      | Expression::NewTarget(_)
+      | Expression::NewExpression(_)
+      | Expression::JSXElement(_)
+      | Expression::JSXFragment(_)
+      | Expression::UnaryExpression(_)
+      | Expression::AssignmentExpression(_)
+      | Expression::YieldExpression(_)
+      | Expression::Super(_)
+      | Expression::FunctionExpression(_)
+      | Expression::ThisExpression(_)
+      | Expression::LogicalExpression(_)
+      | Expression::ImportExpression(_)
+      | Expression::V8IntrinsicExpression(_)
+      | Expression::PrivateFieldExpression(_) => false,
     }
   }
 
-  fn valid_enum_ts_type(&mut self, ts_type: TsType) -> bool {
+  fn valid_enum_ts_type(&mut self, ts_type: &TSType<'a>) -> bool {
     match ts_type {
-      TsType::TsLitType(ts_lit) => match ts_lit.lit {
-        TsLit::Number(_) => true,
-        TsLit::Str(_) | TsLit::Bool(_) | TsLit::BigInt(_) | TsLit::Tpl(_) => {
-          false
-        }
+      TSType::TSLiteralType(ts_lit) => match &ts_lit.literal {
+        TSLiteral::NumericLiteral(_) => true,
+        TSLiteral::StringLiteral(_)
+        | TSLiteral::BooleanLiteral(_)
+        | TSLiteral::BigIntLiteral(_)
+        | TSLiteral::TemplateLiteral(_)
+        | TSLiteral::UnaryExpression(_) => false,
       },
-      TsType::TsKeywordType(_)
-      | TsType::TsThisType(_)
-      | TsType::TsFnOrConstructorType(_)
-      | TsType::TsTypeRef(_)
-      | TsType::TsTypeQuery(_)
-      | TsType::TsTypeLit(_)
-      | TsType::TsArrayType(_)
-      | TsType::TsTupleType(_)
-      | TsType::TsOptionalType(_)
-      | TsType::TsRestType(_)
-      | TsType::TsUnionOrIntersectionType(_)
-      | TsType::TsConditionalType(_)
-      | TsType::TsInferType(_)
-      | TsType::TsParenthesizedType(_)
-      | TsType::TsTypeOperator(_)
-      | TsType::TsIndexedAccessType(_)
-      | TsType::TsMappedType(_)
-      | TsType::TsTypePredicate(_)
-      | TsType::TsImportType(_) => false,
+      _ => false,
     }
   }
 
   fn ident_to_ts_type(
     &mut self,
-    ident: &Ident,
+    ident: &IdentifierReference<'a>,
     as_const: bool,
-  ) -> Option<TsType> {
-    if ident.ctxt == self.unresolved_context {
-      return match ident.sym.as_str() {
+  ) -> Option<TSType<'a>> {
+    let id = ident.to_id(self.scoping);
+    if is_global_ident(ident, self.scoping) {
+      return match ident.name.as_str() {
         "undefined" if as_const => {
-          Some(ts_keyword_type(TsKeywordTypeKind::TsUndefinedKeyword))
+          Some(TSType::new_ts_undefined_keyword(SPAN, &self.builder()))
         }
         "NaN" | "Infinity" => {
-          Some(ts_keyword_type(TsKeywordTypeKind::TsNumberKeyword))
+          Some(ts_keyword_type(self.allocator, TSKeywordKind::Number))
         }
         _ => None,
       };
     }
-    if self.typeof_safe_ids.contains(&ident.to_id()) {
-      Some(TsType::TsTypeQuery(TsTypeQuery {
-        span: DUMMY_SP,
-        expr_name: TsTypeQueryExpr::TsEntityName(TsEntityName::Ident(
-          ident.clone(),
-        )),
-        type_args: None,
-      }))
+    if self.typeof_safe_ids.contains(&id) {
+      Some(TSType::new_ts_type_query(
+        SPAN,
+        TSTypeQueryExprName::new_identifier_reference(
+          SPAN,
+          ident.name,
+          &self.builder(),
+        ),
+        None,
+        &self.builder(),
+      ))
     } else {
       None
     }
@@ -942,62 +1194,74 @@ impl<'a> FastCheckDtsTransformer<'a> {
 
   fn infer_expr_fallback_any(
     &mut self,
-    expr: Expr,
+    expr: &Expression<'a>,
     as_const: bool,
     as_readonly: bool,
-  ) -> Box<TsTypeAnn> {
-    match self.expr_to_ts_type(expr.clone(), as_const, as_readonly) {
-      Some(ts_type) => type_ann(ts_type),
+  ) -> Box<'a, TSTypeAnnotation<'a>> {
+    match self.expr_to_ts_type(expr, as_const, as_readonly) {
+      Some(ts_type) => type_ann(self.allocator, ts_type),
       _ => {
-        self.mark_diagnostic_any_fallback(expr.range());
-        any_type_ann()
+        self.mark_diagnostic_any_fallback(expr.span());
+        any_type_ann(self.allocator)
       }
     }
   }
 
-  fn class_body_to_type(&mut self, body: Vec<ClassMember>) -> Vec<ClassMember> {
-    body
+  fn class_body_to_type(
+    &mut self,
+    body: &Box<'a, ClassBody<'a>>,
+  ) -> Box<'a, ClassBody<'a>> {
+    let filtered: std::vec::Vec<ClassElement<'a>> = body
+      .body
+      .clone_in_with_semantic_ids(self.allocator)
       .into_iter()
       .filter(|member| match member {
-        ClassMember::Constructor(constructor) => !self
-          .public_ranges
-          .is_impl_with_overloads(&constructor.range()),
-        ClassMember::Method(method) => {
-          !self.public_ranges.is_impl_with_overloads(&method.range())
+        ClassElement::MethodDefinition(method) => {
+          !self.public_ranges.is_impl_with_overloads(&method.span)
         }
-        ClassMember::TsIndexSignature(_)
-        | ClassMember::ClassProp(_)
-        | ClassMember::PrivateProp(_)
-        | ClassMember::Empty(_)
-        | ClassMember::StaticBlock(_)
-        | ClassMember::AutoAccessor(_)
-        | ClassMember::PrivateMethod(_) => true,
+        ClassElement::TSIndexSignature(_)
+        | ClassElement::PropertyDefinition(_)
+        | ClassElement::StaticBlock(_)
+        | ClassElement::AccessorProperty(_) => true,
       })
       .filter_map(|member| match member {
-        ClassMember::Constructor(mut class_constructor) => {
-          class_constructor.body = None;
-          self.handle_ts_param_props(&mut class_constructor.params);
-          Some(ClassMember::Constructor(class_constructor))
-        }
-        ClassMember::Method(mut method) => {
-          match valid_prop_name(&method.key, self.unresolved_context) {
-            Some(new_prop_name) => {
-              method.key = new_prop_name;
-            }
-            _ => {
-              return None;
-            }
+        ClassElement::MethodDefinition(mut method) => {
+          // Skip private methods (PrivateIdentifier / #name)
+          if let PropertyKey::PrivateIdentifier(_) = &method.key {
+            return None;
           }
 
-          method.function.body = None;
-          if method.kind == MethodKind::Setter {
-            method.function.return_type = None;
+          if method.kind == MethodDefinitionKind::Constructor {
+            // Constructor
+            method.value.body = None;
+            self.handle_func_params(&mut method.value.params);
+            Some(ClassElement::MethodDefinition(method))
+          } else {
+            // Regular method / getter / setter
+            match valid_prop_name(self.allocator, self.scoping, &method.key) {
+              Some(new_prop_name) => {
+                method.key = new_prop_name;
+              }
+              _ => {
+                return None;
+              }
+            }
+
+            method.value.body = None;
+            if method.kind == MethodDefinitionKind::Set {
+              method.value.return_type = None;
+            }
+            self.handle_func_params(&mut method.value.params);
+            Some(ClassElement::MethodDefinition(method))
           }
-          self.handle_func_params(&mut method.function.params);
-          Some(ClassMember::Method(method))
         }
-        ClassMember::ClassProp(mut prop) => {
-          match valid_prop_name(&prop.key, self.unresolved_context) {
+        ClassElement::PropertyDefinition(mut prop) => {
+          // Skip private properties (PrivateIdentifier)
+          if let PropertyKey::PrivateIdentifier(_) = &prop.key {
+            return None;
+          }
+
+          match valid_prop_name(self.allocator, self.scoping, &prop.key) {
             Some(new_prop_name) => {
               prop.key = new_prop_name;
             }
@@ -1005,177 +1269,240 @@ impl<'a> FastCheckDtsTransformer<'a> {
               return None;
             }
           }
-          if prop.type_ann.is_none()
-            && let Some(value) = prop.value
+          if prop.type_annotation.is_none()
+            && let Some(ref value) = prop.value
           {
-            prop.type_ann = self
-              .expr_to_ts_type(*value, false, false)
-              .map(type_ann)
-              .or_else(|| Some(any_type_ann()));
+            prop.type_annotation = self
+              .expr_to_ts_type(value, false, false)
+              .map(|t| type_ann(self.allocator, t))
+              .or_else(|| Some(any_type_ann(self.allocator)));
           }
           prop.value = None;
           prop.definite = false;
           prop.declare = false;
 
-          Some(ClassMember::ClassProp(prop))
+          Some(ClassElement::PropertyDefinition(prop))
         }
-        ClassMember::TsIndexSignature(index_sig) => {
-          Some(ClassMember::TsIndexSignature(index_sig))
+        ClassElement::TSIndexSignature(index_sig) => {
+          Some(ClassElement::TSIndexSignature(index_sig))
         }
 
         // These can be removed as they are not relevant for types
-        ClassMember::PrivateMethod(_)
-        | ClassMember::PrivateProp(_)
-        | ClassMember::Empty(_)
-        | ClassMember::StaticBlock(_)
-        | ClassMember::AutoAccessor(_) => None,
-      })
-      .collect()
-  }
-
-  fn handle_ts_param_props(
-    &mut self,
-    param_props: &mut Vec<ParamOrTsParamProp>,
-  ) {
-    for param in param_props {
-      match param {
-        ParamOrTsParamProp::TsParamProp(param) => {
-          match &mut param.param {
-            TsParamPropParam::Ident(ident) => {
-              self.handle_func_param_ident(ident);
-            }
-            TsParamPropParam::Assign(assign) => {
-              if let Some(new_pat) = self.handle_func_param_assign(assign) {
-                match new_pat {
-                  Pat::Ident(new_ident) => {
-                    param.param = TsParamPropParam::Ident(new_ident)
-                  }
-                  Pat::Assign(new_assign) => {
-                    param.param = TsParamPropParam::Assign(new_assign)
-                  }
-                  Pat::Rest(_)
-                  | Pat::Object(_)
-                  | Pat::Array(_)
-                  | Pat::Invalid(_)
-                  | Pat::Expr(_) => {
-                    // should never happen for parameter properties
-                    unreachable!();
-                  }
-                }
-              }
-            }
-          }
+        ClassElement::StaticBlock(_) | ClassElement::AccessorProperty(_) => {
+          None
         }
-        ParamOrTsParamProp::Param(param) => self.handle_func_param(param),
-      }
+      })
+      .collect();
+
+    let mut oxc_body = Vec::new_in(&self.allocator);
+    for el in filtered {
+      oxc_body.push(el);
     }
+
+    Box::new_in(
+      ClassBody::new(body.span, oxc_body, &AstBuilder::new(self.allocator)),
+      &self.allocator,
+    )
   }
 
-  fn handle_func_params(&mut self, params: &mut Vec<Param>) {
-    for param in params {
+  fn handle_func_params(&mut self, params: &mut Box<'a, FormalParameters<'a>>) {
+    for param in params.items.iter_mut() {
       self.handle_func_param(param);
     }
   }
 
-  fn handle_func_param(&mut self, param: &mut Param) {
-    match &mut param.pat {
-      Pat::Ident(ident) => {
-        self.handle_func_param_ident(ident);
+  fn handle_func_param(&mut self, param: &mut FormalParameter<'a>) {
+    // In OXC, parameter defaults are stored in FormalParameter::initializer
+    // (not as AssignmentPattern in the pattern field).
+    if let Some(init) = param.initializer.take() {
+      // Has a default value: infer type if missing, make optional, remove default
+      if param.type_annotation.is_none() {
+        param.type_annotation =
+          Some(self.infer_expr_fallback_any(&init, false, false));
       }
-      Pat::Assign(assign_pat) => {
-        if let Some(new_pat) = self.handle_func_param_assign(assign_pat) {
-          param.pat = new_pat;
+      param.optional = true;
+      // initializer already taken via take()
+      return;
+    }
+
+    match &mut param.pattern {
+      BindingPattern::BindingIdentifier(ident) => {
+        if param.type_annotation.is_none() {
+          self.mark_diagnostic_any_fallback(ident.span);
+          param.type_annotation = Some(any_type_ann(self.allocator));
         }
       }
-      Pat::Array(_)
-      | Pat::Rest(_)
-      | Pat::Object(_)
-      | Pat::Invalid(_)
-      | Pat::Expr(_) => {}
-    }
-  }
-
-  fn handle_func_param_ident(&mut self, ident: &mut BindingIdent) {
-    if ident.type_ann.is_none() {
-      self.mark_diagnostic_any_fallback(ident.range());
-      ident.type_ann = Some(any_type_ann());
+      BindingPattern::AssignmentPattern(assign_pat) => {
+        if let Some(new_result) =
+          self.handle_func_param_assign(assign_pat, &mut param.type_annotation)
+        {
+          param.pattern = new_result;
+          param.optional = true;
+        }
+      }
+      BindingPattern::ArrayPattern(_) | BindingPattern::ObjectPattern(_) => {}
     }
   }
 
   fn handle_func_param_assign(
     &mut self,
-    assign_pat: &mut AssignPat,
-  ) -> Option<Pat> {
-    match &mut *assign_pat.left {
-      Pat::Ident(ident) => {
-        if ident.type_ann.is_none() {
-          ident.type_ann = Some(self.infer_expr_fallback_any(
-            *assign_pat.right.clone(),
-            false,
-            false,
-          ));
+    assign_pat: &mut AssignmentPattern<'a>,
+    param_type_annotation: &mut Option<Box<'a, TSTypeAnnotation<'a>>>,
+  ) -> Option<BindingPattern<'a>> {
+    match &mut assign_pat.left {
+      BindingPattern::BindingIdentifier(ident) => {
+        if param_type_annotation.is_none() {
+          *param_type_annotation =
+            Some(self.infer_expr_fallback_any(&assign_pat.right, false, false));
         }
 
-        ident.optional = true;
-        Some(Pat::Ident(ident.clone()))
+        Some(BindingPattern::BindingIdentifier(
+          ident.clone_in_with_semantic_ids(self.allocator),
+        ))
       }
-      Pat::Array(arr_pat) => {
-        if arr_pat.type_ann.is_none() {
-          arr_pat.type_ann = Some(self.infer_expr_fallback_any(
-            *assign_pat.right.clone(),
-            false,
-            false,
-          ));
+      BindingPattern::ArrayPattern(arr_pat) => {
+        if param_type_annotation.is_none() {
+          *param_type_annotation =
+            Some(self.infer_expr_fallback_any(&assign_pat.right, false, false));
         }
 
-        arr_pat.optional = true;
-        Some(Pat::Array(arr_pat.clone()))
+        Some(BindingPattern::ArrayPattern(
+          arr_pat.clone_in_with_semantic_ids(self.allocator),
+        ))
       }
-      Pat::Object(obj_pat) => {
-        if obj_pat.type_ann.is_none() {
-          obj_pat.type_ann = Some(self.infer_expr_fallback_any(
-            *assign_pat.right.clone(),
-            false,
-            false,
-          ));
+      BindingPattern::ObjectPattern(obj_pat) => {
+        if param_type_annotation.is_none() {
+          *param_type_annotation =
+            Some(self.infer_expr_fallback_any(&assign_pat.right, false, false));
         }
 
-        obj_pat.optional = true;
-        Some(Pat::Object(obj_pat.clone()))
+        Some(BindingPattern::ObjectPattern(
+          obj_pat.clone_in_with_semantic_ids(self.allocator),
+        ))
       }
-      Pat::Rest(_) | Pat::Assign(_) | Pat::Expr(_) | Pat::Invalid(_) => None,
+      BindingPattern::AssignmentPattern(_) => None,
     }
   }
 
-  fn pat_to_ts_fn_param(&mut self, pat: Pat) -> Option<TsFnParam> {
-    match pat {
-      Pat::Ident(binding_id) => Some(TsFnParam::Ident(binding_id)),
-      Pat::Array(arr_pat) => Some(TsFnParam::Array(arr_pat)),
-      Pat::Rest(rest_pat) => Some(TsFnParam::Rest(rest_pat)),
-      Pat::Object(obj) => Some(TsFnParam::Object(obj)),
-      Pat::Assign(assign_pat) => self
-        .expr_to_ts_type(*assign_pat.right, false, false)
-        .map(|param| {
-          let name = if let Pat::Ident(ident) = *assign_pat.left {
-            ident.id.sym.clone()
+  fn fn_params_to_ts_fn_params(
+    &mut self,
+    params: &FormalParameters<'a>,
+  ) -> Box<'a, FormalParameters<'a>> {
+    let mut items = Vec::new_in(&self.allocator);
+    for param in &params.items {
+      if let Some(fp) = self.param_to_ts_fn_param(param) {
+        items.push(fp);
+      }
+    }
+    let rest = params.rest.clone_in_with_semantic_ids(self.allocator);
+    Box::new_in(
+      FormalParameters::new(
+        params.span,
+        FormalParameterKind::Signature,
+        items,
+        rest,
+        &AstBuilder::new(self.allocator),
+      ),
+      &self.allocator,
+    )
+  }
+
+  fn param_to_ts_fn_param(
+    &mut self,
+    param: &FormalParameter<'a>,
+  ) -> Option<FormalParameter<'a>> {
+    // In OXC, parameter defaults are in FormalParameter::initializer
+    if let Some(init) = &param.initializer {
+      let ta = param
+        .type_annotation
+        .clone_in_with_semantic_ids(self.allocator)
+        .or_else(|| {
+          self
+            .expr_to_ts_type(init, false, false)
+            .map(|t| type_ann(self.allocator, t))
+        });
+      return Some(FormalParameter::new(
+        param.span,
+        Vec::new_in(&self.allocator),
+        param.pattern.clone_in_with_semantic_ids(self.allocator),
+        ta,
+        None,
+        false,
+        param.accessibility,
+        param.readonly,
+        param.r#override,
+        &AstBuilder::new(self.allocator),
+      ));
+    }
+
+    match &param.pattern {
+      BindingPattern::BindingIdentifier(binding_id) => {
+        Some(FormalParameter::new(
+          param.span,
+          Vec::new_in(&self.allocator),
+          BindingPattern::BindingIdentifier(
+            binding_id.clone_in_with_semantic_ids(self.allocator),
+          ),
+          param
+            .type_annotation
+            .clone_in_with_semantic_ids(self.allocator),
+          None,
+          param.optional,
+          param.accessibility,
+          param.readonly,
+          param.r#override,
+          &AstBuilder::new(self.allocator),
+        ))
+      }
+      BindingPattern::ArrayPattern(_) => {
+        Some(param.clone_in_with_semantic_ids(self.allocator))
+      }
+      BindingPattern::ObjectPattern(_) => {
+        Some(param.clone_in_with_semantic_ids(self.allocator))
+      }
+      BindingPattern::AssignmentPattern(assign_pat) => self
+        .expr_to_ts_type(&assign_pat.right, false, false)
+        .map(|ts_type| {
+          let name = if let BindingPattern::BindingIdentifier(ident) =
+            &assign_pat.left
+          {
+            ident.name
           } else {
-            self.gen_unique_name().into()
+            Ident::from(self.allocator.alloc_str(&self.gen_unique_name()))
           };
 
-          TsFnParam::Ident(BindingIdent {
-            id: Ident::new(name, assign_pat.span, Default::default()),
-            type_ann: Some(type_ann(param)),
-          })
+          FormalParameter::new(
+            assign_pat.span,
+            Vec::new_in(&self.allocator),
+            BindingPattern::BindingIdentifier(Box::new_in(
+              BindingIdentifier::new(
+                assign_pat.span,
+                name,
+                &AstBuilder::new(self.allocator),
+              ),
+              &self.allocator,
+            )),
+            Some(type_ann(self.allocator, ts_type)),
+            None,
+            false,
+            None,
+            false,
+            false,
+            &AstBuilder::new(self.allocator),
+          )
         }),
-      Pat::Expr(expr) => {
-        self.mark_diagnostic_unable_to_infer(expr.range());
-        None
-      }
-      // Invalid code is invalid, not sure why SWC doesn't throw
-      // a parse error here.
-      Pat::Invalid(_) => None,
     }
   }
+}
+
+/// Check if a TSType is the `const` type reference used in `as const`.
+fn is_ts_const_type(ty: &TSType) -> bool {
+  if let TSType::TSTypeReference(type_ref) = ty
+    && let TSTypeName::IdentifierReference(ident) = &type_ref.type_name
+  {
+    return ident.name.as_str() == "const";
+  }
+  false
 }
 
 #[derive(Default)]
@@ -1197,101 +1524,130 @@ struct PrescannedModuleIds {
 /// global `Readonly` utility type since that identifier could be shadowed
 /// by a module-local type declaration. Types that can't be represented
 /// structurally return `None`.
-fn readonly_of(ts_type: TsType) -> Option<TsType> {
+fn readonly_of<'a>(
+  allocator: &'a Allocator,
+  ts_type: TSType<'a>,
+) -> Option<TSType<'a>> {
   match ts_type {
-    TsType::TsTypeLit(mut type_lit)
+    TSType::TSTypeLiteral(mut type_lit)
       if type_lit.members.iter().all(|member| {
         matches!(
           member,
-          TsTypeElement::TsPropertySignature(_)
-            | TsTypeElement::TsIndexSignature(_)
+          TSSignature::TSPropertySignature(_)
+            | TSSignature::TSIndexSignature(_)
         )
       }) =>
     {
-      for member in &mut type_lit.members {
+      for member in type_lit.members.iter_mut() {
         match member {
-          TsTypeElement::TsPropertySignature(prop) => prop.readonly = true,
-          TsTypeElement::TsIndexSignature(index) => index.readonly = true,
+          TSSignature::TSPropertySignature(prop) => prop.readonly = true,
+          TSSignature::TSIndexSignature(index) => index.readonly = true,
           _ => unreachable!(),
         }
       }
-      Some(TsType::TsTypeLit(type_lit))
+      Some(TSType::TSTypeLiteral(type_lit))
     }
-    TsType::TsArrayType(_) | TsType::TsTupleType(_) => {
-      Some(ts_readonly(ts_type))
+    TSType::TSArrayType(_) | TSType::TSTupleType(_) => {
+      Some(ts_readonly(allocator, ts_type))
     }
-    TsType::TsTypeOperator(op) if op.op == TsTypeOperatorOp::ReadOnly => {
-      Some(TsType::TsTypeOperator(op))
+    TSType::TSTypeOperatorType(op)
+      if op.operator == TSTypeOperatorOperator::Readonly =>
+    {
+      Some(TSType::TSTypeOperatorType(op))
     }
     // `Object.freeze` returns functions unchanged
-    TsType::TsFnOrConstructorType(_) => Some(ts_type),
+    TSType::TSFunctionType(_) => Some(ts_type),
     _ => None,
   }
 }
 
-fn is_array_type(ty: &TsType) -> bool {
+fn is_array_type(ty: &TSType) -> bool {
   match ty {
-    TsType::TsArrayType(_) | TsType::TsTupleType(_) => true,
-    TsType::TsTypeOperator(op) if op.op == TsTypeOperatorOp::ReadOnly => {
-      is_array_type(&op.type_ann)
+    TSType::TSArrayType(_) | TSType::TSTupleType(_) => true,
+    TSType::TSTypeOperatorType(op)
+      if op.operator == TSTypeOperatorOperator::Readonly =>
+    {
+      is_array_type(&op.type_annotation)
     }
-    TsType::TsTypeRef(type_ref) => matches!(
+    TSType::TSTypeReference(type_ref) => matches!(
       &type_ref.type_name,
-      TsEntityName::Ident(ident)
-        if ident.sym == "Array" || ident.sym == "ReadonlyArray"
+      TSTypeName::IdentifierReference(ident)
+        if ident.name == "Array" || ident.name == "ReadonlyArray"
     ),
     _ => false,
   }
 }
 
-fn is_array_lit_init(expr: &Expr) -> bool {
+fn is_array_lit_init(expr: &Expression) -> bool {
   match expr {
-    Expr::Array(_) => true,
-    Expr::Paren(e) => is_array_lit_init(&e.expr),
-    Expr::TsConstAssertion(e) => is_array_lit_init(&e.expr),
-    Expr::TsSatisfies(e) => is_array_lit_init(&e.expr),
-    Expr::TsAs(e) => is_array_type(&e.type_ann),
+    Expression::ArrayExpression(_) => true,
+    Expression::ParenthesizedExpression(e) => is_array_lit_init(&e.expression),
+    Expression::TSSatisfiesExpression(e) => is_array_lit_init(&e.expression),
+    Expression::TSAsExpression(e) => {
+      if is_ts_const_type(&e.type_annotation) {
+        is_array_lit_init(&e.expression)
+      } else {
+        is_array_type(&e.type_annotation)
+      }
+    }
     _ => false,
   }
 }
 
-fn prescan_module_ids(module: &Module) -> PrescannedModuleIds {
-  fn add_class(ids: &mut PrescannedModuleIds, ident: &Ident, class: &Class) {
-    ids.typeof_safe.insert(ident.to_id());
-    if class.type_params.is_none() {
-      ids.non_generic_classes.insert(ident.to_id());
+fn prescan_module_ids(
+  program: &Program,
+  scoping: Option<&Scoping>,
+) -> PrescannedModuleIds {
+  fn add_class(
+    ids: &mut PrescannedModuleIds,
+    scoping: Option<&Scoping>,
+    ident: &BindingIdentifier,
+    class: &Class,
+  ) {
+    ids.typeof_safe.insert(ident.to_id(scoping));
+    if class.type_parameters.is_none() {
+      ids.non_generic_classes.insert(ident.to_id(scoping));
     }
   }
 
-  fn add_decl(ids: &mut PrescannedModuleIds, decl: &Decl) {
+  fn add_decl(
+    ids: &mut PrescannedModuleIds,
+    scoping: Option<&Scoping>,
+    decl: &Declaration,
+  ) {
     match decl {
-      Decl::Fn(n) => {
-        ids.typeof_safe.insert(n.ident.to_id());
+      Declaration::FunctionDeclaration(n) => {
+        if let Some(ident) = &n.id {
+          ids.typeof_safe.insert(ident.to_id(scoping));
+        }
       }
-      Decl::Class(n) => {
-        add_class(ids, &n.ident, &n.class);
+      Declaration::ClassDeclaration(n) => {
+        if let Some(ident) = &n.id {
+          add_class(ids, scoping, ident, n);
+        }
       }
-      Decl::Var(n) => {
-        if n.kind == VarDeclKind::Const {
-          for declarator in &n.decls {
-            if let Pat::Ident(ident) = &declarator.name {
-              let is_typed = ident.type_ann.is_some();
-              let has_fn_init = matches!(
-                declarator.init.as_deref(),
-                Some(Expr::Fn(_) | Expr::Arrow(_))
-              );
-              if is_typed || has_fn_init {
-                ids.typeof_safe.insert(ident.id.to_id());
-              }
-              let is_array_typed = match &ident.type_ann {
-                Some(type_ann) => is_array_type(&type_ann.type_ann),
-                None => {
-                  declarator.init.as_deref().is_some_and(is_array_lit_init)
-                }
-              };
-              if is_array_typed {
-                ids.array_typed.insert(ident.id.to_id());
-              }
+      Declaration::VariableDeclaration(n)
+        if n.kind == VariableDeclarationKind::Const =>
+      {
+        for declarator in &n.declarations {
+          if let BindingPattern::BindingIdentifier(ident) = &declarator.id {
+            let is_typed = declarator.type_annotation.is_some();
+            let has_fn_init = matches!(
+              declarator.init,
+              Some(
+                Expression::FunctionExpression(_)
+                  | Expression::ArrowFunctionExpression(_)
+              )
+            );
+            if is_typed || has_fn_init {
+              ids.typeof_safe.insert(ident.to_id(scoping));
+            }
+            let is_array_typed = match &declarator.type_annotation {
+              Some(type_ann) => is_array_type(&type_ann.type_annotation),
+              None => declarator.init.as_ref().is_some_and(is_array_lit_init),
+            };
+            if is_array_typed {
+              ids.array_typed.insert(ident.to_id(scoping));
             }
           }
         }
@@ -1301,28 +1657,29 @@ fn prescan_module_ids(module: &Module) -> PrescannedModuleIds {
   }
 
   let mut ids = PrescannedModuleIds::default();
-  for item in &module.body {
-    match item {
-      ModuleItem::Stmt(Stmt::Decl(decl)) => add_decl(&mut ids, decl),
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(n)) => {
-        add_decl(&mut ids, &n.decl)
+  for stmt in &program.body {
+    match stmt {
+      Statement::ExportDeclaration(n) => {
+        add_decl(&mut ids, scoping, &n.declaration)
       }
-      ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(n)) => {
-        match &n.decl {
-          DefaultDecl::Class(n) => {
-            if let Some(ident) = &n.ident {
-              add_class(&mut ids, ident, &n.class);
-            }
+      Statement::ExportDefaultDeclaration(n) => match &n.declaration {
+        ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+          if let Some(ident) = &class.id {
+            add_class(&mut ids, scoping, ident, class);
           }
-          DefaultDecl::Fn(n) => {
-            if let Some(ident) = &n.ident {
-              ids.typeof_safe.insert(ident.to_id());
-            }
+        }
+        ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+          if let Some(ident) = &func.id {
+            ids.typeof_safe.insert(ident.to_id(scoping));
           }
-          DefaultDecl::TsInterfaceDecl(_) => {}
+        }
+        _ => {}
+      },
+      stmt => {
+        if let Some(decl) = stmt.as_declaration() {
+          add_decl(&mut ids, scoping, decl);
         }
       }
-      _ => {}
     }
   }
   ids
@@ -1331,8 +1688,8 @@ fn prescan_module_ids(module: &Module) -> PrescannedModuleIds {
 /// Whether the expression is a reference to a well-known symbol on the
 /// global `Symbol` object (e.g. `Symbol.iterator` or `Symbol.dispose`).
 fn is_well_known_symbol_expr(
-  expr: &Expr,
-  unresolved_context: SyntaxContext,
+  expr: &Expression,
+  scoping: Option<&Scoping>,
 ) -> bool {
   const WELL_KNOWN_SYMBOL_NAMES: [&str; 16] = [
     "asyncDispose",
@@ -1353,109 +1710,151 @@ fn is_well_known_symbol_expr(
     "unscopables",
   ];
 
-  let Expr::Member(member_expr) = expr else {
+  let Expression::StaticMemberExpression(member_expr) = expr else {
     return false;
   };
-  let Some(obj_ident) = member_expr.obj.as_ident() else {
+  let Expression::Identifier(obj_ident) = &member_expr.object else {
     return false;
   };
-  if obj_ident.sym != "Symbol" || obj_ident.ctxt != unresolved_context {
+  if obj_ident.name != "Symbol" || !is_global_ident(obj_ident, scoping) {
     return false;
   }
-  let Some(prop_ident) = member_expr.prop.as_ident() else {
-    return false;
-  };
-  WELL_KNOWN_SYMBOL_NAMES.contains(&prop_ident.sym.as_str())
+  WELL_KNOWN_SYMBOL_NAMES.contains(&member_expr.property.name.as_str())
 }
 
-fn valid_prop_name(
-  prop_name: &PropName,
-  unresolved_context: SyntaxContext,
-) -> Option<PropName> {
-  fn prop_name_from_expr(
-    expr: &Expr,
-    unresolved_context: SyntaxContext,
-  ) -> Option<PropName> {
-    match expr {
-      Expr::Lit(e) => match &e {
-        Lit::Str(e) => Some(PropName::Str(e.clone())),
-        Lit::Num(e) => Some(PropName::Num(e.clone())),
-        Lit::BigInt(e) => Some(PropName::BigInt(e.clone())),
-        Lit::Bool(_) | Lit::Null(_) | Lit::Regex(_) | Lit::JSXText(_) => None,
-      },
-      Expr::Tpl(e) => {
-        if e.quasis.is_empty() && e.exprs.len() == 1 {
-          prop_name_from_expr(&e.exprs[0], unresolved_context)
+fn valid_prop_name<'a>(
+  allocator: &'a Allocator,
+  scoping: Option<&Scoping>,
+  prop_key: &PropertyKey<'a>,
+) -> Option<PropertyKey<'a>> {
+  fn prop_name_from_property_key<'a>(
+    allocator: &'a Allocator,
+    scoping: Option<&Scoping>,
+    key: &PropertyKey<'a>,
+  ) -> Option<PropertyKey<'a>> {
+    match key {
+      PropertyKey::StaticIdentifier(_) => {
+        Some(key.clone_in_with_semantic_ids(allocator))
+      }
+      PropertyKey::PrivateIdentifier(_) => {
+        Some(key.clone_in_with_semantic_ids(allocator))
+      }
+      PropertyKey::StaticStringLiteral(_)
+      | PropertyKey::StaticNumericLiteral(_)
+      | PropertyKey::StaticBigIntLiteral(_) => {
+        Some(key.clone_in_with_semantic_ids(allocator))
+      }
+      // computed literal keys (`["a"]`, `[1]`, `[1n]`) are emitted as plain
+      // keys, matching the pre-oxc-0.160 `computed = false` behavior
+      PropertyKey::StringLiteral(s) => Some(PropertyKey::StaticStringLiteral(
+        s.clone_in_with_semantic_ids(allocator),
+      )),
+      PropertyKey::NumericLiteral(n) => {
+        Some(PropertyKey::StaticNumericLiteral(
+          n.clone_in_with_semantic_ids(allocator),
+        ))
+      }
+      PropertyKey::BigIntLiteral(b) => Some(PropertyKey::StaticBigIntLiteral(
+        b.clone_in_with_semantic_ids(allocator),
+      )),
+      PropertyKey::TemplateLiteral(tpl) => {
+        if tpl.quasis.is_empty() && tpl.expressions.len() == 1 {
+          prop_name_from_expr(allocator, scoping, &tpl.expressions[0])
         } else {
           None
         }
       }
-      Expr::Paren(e) => prop_name_from_expr(&e.expr, unresolved_context),
-      Expr::TsTypeAssertion(e) => {
-        prop_name_from_expr(&e.expr, unresolved_context)
+      PropertyKey::ParenthesizedExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
       }
-      Expr::TsConstAssertion(e) => {
-        prop_name_from_expr(&e.expr, unresolved_context)
+      PropertyKey::TSTypeAssertion(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
       }
-      Expr::TsNonNull(e) => prop_name_from_expr(&e.expr, unresolved_context),
-      Expr::TsAs(e) => prop_name_from_expr(&e.expr, unresolved_context),
-      Expr::TsSatisfies(e) => prop_name_from_expr(&e.expr, unresolved_context),
-      Expr::Ident(_) => Some(PropName::Computed(ComputedPropName {
-        #[allow(clippy::disallowed_methods)]
-        span: deno_ast::swc::common::Spanned::span(&expr),
-        expr: Box::new(expr.clone()),
-      })),
-      Expr::Member(_) => {
-        if is_well_known_symbol_expr(expr, unresolved_context) {
-          Some(PropName::Computed(ComputedPropName {
-            #[allow(clippy::disallowed_methods)]
-            span: deno_ast::swc::common::Spanned::span(&expr),
-            expr: Box::new(expr.clone()),
-          }))
+      PropertyKey::TSNonNullExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      PropertyKey::TSAsExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      PropertyKey::TSSatisfiesExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      PropertyKey::Identifier(_ident) => {
+        // Computed identifier - keep as computed property key
+        Some(key.clone_in_with_semantic_ids(allocator))
+      }
+      PropertyKey::StaticMemberExpression(_) => {
+        // `[Symbol.iterator]` and friends
+        let expr = key.as_expression()?;
+        if is_well_known_symbol_expr(expr, scoping) {
+          Some(key.clone_in_with_semantic_ids(allocator))
         } else {
           None
         }
       }
-      Expr::TaggedTpl(_)
-      | Expr::This(_)
-      | Expr::Array(_)
-      | Expr::Object(_)
-      | Expr::Fn(_)
-      | Expr::Unary(_)
-      | Expr::Update(_)
-      | Expr::Bin(_)
-      | Expr::Assign(_)
-      | Expr::SuperProp(_)
-      | Expr::Cond(_)
-      | Expr::Call(_)
-      | Expr::New(_)
-      | Expr::Seq(_)
-      | Expr::Arrow(_)
-      | Expr::Class(_)
-      | Expr::Yield(_)
-      | Expr::Await(_)
-      | Expr::MetaProp(_)
-      | Expr::JSXMember(_)
-      | Expr::JSXNamespacedName(_)
-      | Expr::JSXEmpty(_)
-      | Expr::JSXElement(_)
-      | Expr::JSXFragment(_)
-      | Expr::TsInstantiation(_)
-      | Expr::PrivateName(_)
-      | Expr::OptChain(_)
-      | Expr::Invalid(_) => None,
+      _ => None,
     }
   }
 
-  match prop_name {
-    PropName::Ident(_)
-    | PropName::Str(_)
-    | PropName::Num(_)
-    | PropName::BigInt(_) => Some(prop_name.clone()),
-    PropName::Computed(computed) => {
-      prop_name_from_expr(&computed.expr, unresolved_context)
+  fn prop_name_from_expr<'a>(
+    allocator: &'a Allocator,
+    scoping: Option<&Scoping>,
+    expr: &Expression<'a>,
+  ) -> Option<PropertyKey<'a>> {
+    match expr {
+      Expression::StringLiteral(s) => Some(PropertyKey::StaticStringLiteral(
+        s.clone_in_with_semantic_ids(allocator),
+      )),
+      Expression::NumericLiteral(n) => Some(PropertyKey::StaticNumericLiteral(
+        n.clone_in_with_semantic_ids(allocator),
+      )),
+      Expression::BigIntLiteral(b) => Some(PropertyKey::StaticBigIntLiteral(
+        b.clone_in_with_semantic_ids(allocator),
+      )),
+      Expression::TemplateLiteral(e) => {
+        if e.quasis.is_empty() && e.expressions.len() == 1 {
+          prop_name_from_expr(allocator, scoping, &e.expressions[0])
+        } else {
+          None
+        }
+      }
+      Expression::ParenthesizedExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      Expression::TSTypeAssertion(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      Expression::TSNonNullExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      Expression::TSAsExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      Expression::TSSatisfiesExpression(e) => {
+        prop_name_from_expr(allocator, scoping, &e.expression)
+      }
+      Expression::Identifier(id) => {
+        // Computed identifier reference
+        Some(PropertyKey::new_identifier(
+          id.span,
+          id.name,
+          &AstBuilder::new(allocator),
+        ))
+      }
+      Expression::StaticMemberExpression(_) => {
+        if is_well_known_symbol_expr(expr, scoping) {
+          Some(PropertyKey::from(
+            expr.clone_in_with_semantic_ids(allocator),
+          ))
+        } else {
+          None
+        }
+      }
+      _ => None,
     }
   }
+
+  prop_name_from_property_key(allocator, scoping, prop_key)
 }
 
 #[cfg(test)]
@@ -1467,6 +1866,7 @@ mod tests {
   use crate::ModuleGraph;
   use crate::WorkspaceMember;
   use crate::ast::CapturingModuleAnalyzer;
+  use crate::ast::EsParser;
   use crate::fast_check::range_finder::find_public_ranges;
   use crate::fast_check::transform_dts::FastCheckDtsTransformer;
   use crate::source::MemoryLoader;
@@ -1475,8 +1875,8 @@ mod tests {
   use deno_ast::EmitOptions;
   use deno_ast::EmittedSourceText;
   use deno_ast::ModuleSpecifier;
-  use deno_ast::SourceMap;
   use deno_ast::emit;
+  use deno_ast::oxc::allocator::CloneIn;
   use deno_semver::package::PackageNv;
   use indexmap::IndexMap;
   use url::Url;
@@ -1496,6 +1896,7 @@ mod tests {
       vec![],
     );
     let analyzer = CapturingModuleAnalyzer::default();
+    let allocator = deno_ast::oxc::allocator::Allocator::default();
     let mut graph = ModuleGraph::new(GraphKind::All);
     graph
       .build(
@@ -1509,16 +1910,28 @@ mod tests {
       )
       .await;
 
-    let root_sym = RootSymbol::new(&graph, &analyzer);
+    let root_sym = RootSymbol::new(&graph, &analyzer, &allocator);
 
-    let module_info = root_sym
+    let _module_info = root_sym
       .module_from_specifier(&specifier)
       .unwrap()
       .esm()
       .unwrap();
 
-    let parsed_source = module_info.source();
-    let program = parsed_source.program_ref().to_owned();
+    let parsed_source = analyzer
+      .parse_program(
+        &allocator,
+        crate::ast::ParseOptions {
+          specifier: &specifier,
+          source: source.into(),
+          media_type: deno_ast::MediaType::TypeScript,
+          scope_analysis: true,
+        },
+      )
+      .unwrap();
+    let program = parsed_source
+      .program()
+      .clone_in_with_semantic_ids(&allocator);
     let nv = PackageNv::from_str("package@1.0.0").unwrap();
     let public_ranges = find_public_ranges(
       None,
@@ -1540,28 +1953,25 @@ mod tests {
     .unwrap();
 
     let mut transformer = FastCheckDtsTransformer::new(
+      &allocator,
       parsed_source.text_info_lazy(),
       &public_ranges,
       &specifier,
-      parsed_source.unresolved_context(),
+      parsed_source.scoping(),
     );
     let program = transformer.transform(program);
 
-    let comments = parsed_source.comments().as_single_threaded();
-
-    let source_map =
-      SourceMap::single(specifier, parsed_source.text().to_string());
-
     let EmittedSourceText { text: actual, .. } = emit(
-      (&program).into(),
-      &comments,
-      &source_map,
+      &program,
+      parsed_source.text(),
+      specifier.as_ref(),
       &EmitOptions {
         remove_comments: false,
         source_map: deno_ast::SourceMapOption::None,
         source_map_base: None,
         source_map_file: None,
         inline_sources: false,
+        ascii_only: false,
       },
     )
     .unwrap();
@@ -1852,8 +2262,7 @@ export function foo(a: any): number {
     // TODO: Requires type resolving
     transform_dts_test(
       r#"export const foo = { bar } as const;"#,
-      r#"export declare const foo: {
-};"#,
+      r#"export declare const foo: {};"#,
     )
     .await;
   }
@@ -1875,8 +2284,7 @@ export const obj = {
   typed,
 };"#,
       r#"export declare function fAdd(a: number, b: number): number;
-export declare class Foo {
-}
+export declare class Foo {}
 declare const arrow: (a: string) => string;
 declare const typed: number;
 export declare const obj: {
@@ -1894,8 +2302,7 @@ export declare const obj: {
       r#"let counter = 0;
 export const obj = { counter };"#,
       r#"declare let counter: number;
-export declare const obj: {
-};"#,
+export declare const obj: {};"#,
     )
     .await;
   }
@@ -1942,8 +2349,7 @@ export class Foo {
       r#"declare const Symbol: {
   readonly iterator: "iter";
 };
-export declare class Foo {
-}"#,
+export declare class Foo {}"#,
     )
     .await;
   }
@@ -1998,8 +2404,7 @@ export declare const bad: any;"#,
     transform_dts_test(
       r#"export class Dimensions {}
 export const a = { d: new Dimensions() };"#,
-      r#"export declare class Dimensions {
-}
+      r#"export declare class Dimensions {}
 export declare const a: {
   readonly d: Dimensions;
 };"#,
@@ -2010,8 +2415,7 @@ export declare const a: {
     transform_dts_test(
       r#"export class Box<T> {}
 export const a = new Box("test");"#,
-      r#"export declare class Box<T> {
-}
+      r#"export declare class Box<T> {}
 export declare const a: any;"#,
     )
     .await;
@@ -2183,14 +2587,11 @@ export declare const frozen: {
 
   #[tokio::test]
   async fn dts_type_export() {
-    transform_dts_test(r#"interface Foo {}"#, "interface Foo {\n}").await;
+    transform_dts_test(r#"interface Foo {}"#, "interface Foo {}").await;
     transform_dts_test(r#"type Foo = number;"#, "type Foo = number;").await;
 
-    transform_dts_test(
-      r#"export interface Foo {}"#,
-      "export interface Foo {\n}",
-    )
-    .await;
+    transform_dts_test(r#"export interface Foo {}"#, "export interface Foo {}")
+      .await;
     transform_dts_test(
       r#"export type Foo = number;"#,
       "export type Foo = number;",
