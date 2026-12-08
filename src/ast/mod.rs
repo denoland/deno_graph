@@ -1203,6 +1203,48 @@ mod tests {
   }
 
   #[test]
+  fn test_analyze_dependencies_unterminated_import() {
+    // swc recovered from an unterminated string literal, so the dependencies
+    // of a module with an import that's still being typed (ex. in the LSP) are
+    // analyzed. The syntax error is in the parsed source's diagnostics and
+    // fails emitting.
+    let specifier =
+      ModuleSpecifier::parse("file:///a/test.ts").expect("bad specifier");
+    for source in [
+      "import x from \"npm:@denotest/types-exports-subpaths@1/c",
+      "import x from \"npm:@denotest/types-exports-subpaths@1/c\n",
+      "import x from \"npm:@denotest/types-exports-subpaths@1/c\nx;\n",
+    ] {
+      let module_info = ParserModuleAnalyzer::default()
+        .analyze_sync(&specifier, source.into(), MediaType::TypeScript)
+        .unwrap_or_else(|err| panic!("{source:?}: {err}"));
+      let dependencies = module_info.dependencies;
+      assert_eq!(dependencies.len(), 1, "{source:?}");
+      let dep = dependencies[0].as_static().unwrap();
+      // deno_ast recovers by terminating the string at its last character
+      assert_eq!(
+        dep.specifier.to_string(),
+        "npm:@denotest/types-exports-subpaths@1/",
+        "{source:?}"
+      );
+      assert_eq!(
+        dep.specifier_range,
+        PositionRange {
+          start: Position {
+            line: 0,
+            character: 14,
+          },
+          end: Position {
+            line: 0,
+            character: 55,
+          },
+        },
+        "{source:?}"
+      );
+    }
+  }
+
+  #[test]
   fn test_analyze_self_types() {
     let specifier =
       ModuleSpecifier::parse("file:///a/test.js").expect("bad specifier");
