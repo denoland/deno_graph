@@ -29,7 +29,7 @@ export function el(htmlStrings: HtmlStrings, ...values: unknown[]): Node {
     at file://<tmpdir>/src/html/html-tag-fn.ts:40:69
 
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { html, el, HtmlStrings } from "./html-tag-fn.ts";
+export { html, el, HtmlStrings } from './html-tag-fn.ts'
                    ~~~~~~~~~~~
     at file://<tmpdir>/src/html/index.ts:1:20
 

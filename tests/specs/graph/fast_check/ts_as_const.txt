@@ -72,11 +72,7 @@ import 'jsr:@scope/a'
 Fast check https://jsr.io/@scope/a/1.0.0/mod.ts:
   {}
   export const foo = [1, 2] as const;
-  export const bar = [
-    1,
-    ,
-    2
-  ] as const;
+  export const bar = [1, , 2] as const;
   export const obj = {
     str: "bar",
     bool: true,
@@ -84,9 +80,10 @@ Fast check https://jsr.io/@scope/a/1.0.0/mod.ts:
     num: 42,
     nullish: null
   } as const;
+
   export const spread = {
     foo: 1,
-    ...obj
+    ...obj,
   } as const;
   --- DTS ---
   export declare const foo: readonly [1, 2];

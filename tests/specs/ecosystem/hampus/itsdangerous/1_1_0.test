@@ -25,19 +25,19 @@ hampus/itsdangerous/1.1.0
 
 -- stderr --
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { DefaultSerializer, Serializer, SerializerOptions } from "./serializer.ts";
-         ~~~~~~~~~~~~~~~~~
-    at file://<tmpdir>/src/index.ts:3:10
+export {DefaultSerializer, Serializer, SerializerOptions} from './serializer.ts';
+        ~~~~~~~~~~~~~~~~~
+    at file://<tmpdir>/src/index.ts:3:9
 
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { DefaultSerializer, Serializer, SerializerOptions } from "./serializer.ts";
-                                        ~~~~~~~~~~~~~~~~~
-    at file://<tmpdir>/src/index.ts:3:41
+export {DefaultSerializer, Serializer, SerializerOptions} from './serializer.ts';
+                                       ~~~~~~~~~~~~~~~~~
+    at file://<tmpdir>/src/index.ts:3:40
 
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { HMACAlgorithm, KeyDerivation, NoneAlgorithm, Signer, SignerOptions, SigningAlgorithm } from "./signer.ts";
-                                                              ~~~~~~~~~~~~~
-    at file://<tmpdir>/src/index.ts:4:63
+export {HMACAlgorithm, KeyDerivation, NoneAlgorithm, Signer, SignerOptions, SigningAlgorithm} from './signer.ts';
+                                                             ~~~~~~~~~~~~~
+    at file://<tmpdir>/src/index.ts:4:62
 
 Found 3 errors.
 

@@ -150,7 +150,9 @@ Fast check https://jsr.io/@scope/a/1.0.0/mod.ts:
     }
   }
   import { functions } from "./functions.ts";
+
   export type Test = functions.Function;
+
   export { functions } from "./functions.ts";
   --- DTS ---
   import { functions } from "./functions.ts";

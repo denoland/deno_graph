@@ -14,24 +14,24 @@ pedrokehl/caminho/1.3.3
 
 -- stderr --
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { from, From } from "./from.ts";
+export { from, From } from './from.ts'
                ~~~~
-    at file://<tmpdir>/src/index.ts:7:16
+    at file://<tmpdir>/src/index.ts:19:16
 
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { fromItem, type FromItemParams, FromItem } from "./from.ts";
+export { fromItem, type FromItemParams, FromItem } from './from.ts'
                                         ~~~~~~~~
-    at file://<tmpdir>/src/index.ts:8:41
+    at file://<tmpdir>/src/index.ts:20:41
 
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { fromArray, type FromArrayParams, FromArray } from "./from.ts";
+export { fromArray, type FromArrayParams, FromArray } from './from.ts'
                                           ~~~~~~~~~
-    at file://<tmpdir>/src/index.ts:9:43
+    at file://<tmpdir>/src/index.ts:21:43
 
 TS1205 [ERROR]: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.
-export { fromFn, type FromFnParams, FromFn } from "./from.ts";
+export { fromFn, type FromFnParams, FromFn } from './from.ts'
                                     ~~~~~~
-    at file://<tmpdir>/src/index.ts:10:37
+    at file://<tmpdir>/src/index.ts:22:37
 
 Found 4 errors.
 

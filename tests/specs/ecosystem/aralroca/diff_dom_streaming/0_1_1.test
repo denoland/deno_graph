@@ -19,9 +19,9 @@ type Callback = (node: Node) => void;
     at file://<tmpdir>/index.d.ts:1:24
 
 TS2304 [ERROR]: Cannot find name 'Node'.
-export default function diff(oldNode: Node, reader: ReadableStreamDefaultReader, forEachStreamNode?: Callback): Promise<void>;
-                                      ~~~~
-    at file://<tmpdir>/index.d.ts:2:39
+  oldNode: Node,
+           ~~~~
+    at file://<tmpdir>/index.d.ts:4:12
 
 TS2304 [ERROR]: Cannot find name 'Node'.
 type Callback = (node: Node) => void;

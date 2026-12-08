@@ -16,7 +16,7 @@ TS2307 [ERROR]: Cannot find module 'file://<tmpdir>/src/@lou.codes/constants/emp
 TS2304 [ERROR]: Cannot find name 'HTMLAllCollection'.
 export type Falsy = EmptyString | HTMLAllCollection | Nullish | 0 | 0n | false;
                                   ~~~~~~~~~~~~~~~~~
-    at file://<tmpdir>/src/Falsy.ts:25:35
+    at file://<tmpdir>/src/Falsy.ts:26:35
 
 Found 2 errors.
 

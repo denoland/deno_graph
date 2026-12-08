@@ -77,8 +77,9 @@ Fast check https://jsr.io/@scope/a/1.0.0/mod.ts:
     /** RFC 2518, 10.1 */
     Processing: 102,
     /** RFC 8297 **/
-    EarlyHints: 103
-  };
+    EarlyHints: 103,
+  }
+
   export type Status = typeof STATUS_CODE.Continue;
   --- DTS ---
   export declare const STATUS_CODE: {

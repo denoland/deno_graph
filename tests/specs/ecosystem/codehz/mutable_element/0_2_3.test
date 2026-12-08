@@ -235,10 +235,14 @@ TS2304 [ERROR]: Cannot find name 'Node'.
     at file://<tmpdir>/src/range.ts:25:17
 
 TS2304 [ERROR]: Cannot find name 'Node'.
+export type MutateAction<N = Node> =
+                             ~~~~
     at file://<tmpdir>/src/types.ts:5:30
 
 TS2304 [ERROR]: Cannot find name 'Node'.
-    at file://<tmpdir>/src/types.ts:5:64
+  | Node
+    ~~~~
+    at file://<tmpdir>/src/types.ts:9:5
 
 TS4114 [ERROR]: This member must have an 'override' modifier because it overrides a member in the base class 'Reactor<T>'.
   static create<T = void>(handler: (push: (input: T) => boolean, stop: () => void) => void | (() => void)): BufferedReactor<T> {

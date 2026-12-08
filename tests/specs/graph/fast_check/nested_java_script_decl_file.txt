@@ -189,6 +189,7 @@ Fast check https://jsr.io/@scope/a/1.0.0/a.d.ts:
   export class A1 {
     method(): string;
   }
+
   export class A2 {}
   export class A3 {}
   --- DTS ---

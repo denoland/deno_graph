@@ -1725,6 +1725,10 @@ impl<'a> EsModuleInfo<'a> {
     &self.source_text
   }
 
+  pub fn source_text_arc(&self) -> &std::sync::Arc<str> {
+    &self.source_text
+  }
+
   pub fn source_text_info(&self) -> &SourceTextInfo {
     &self.source_text_info
   }

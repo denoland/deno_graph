@@ -14,14 +14,14 @@ aralroca/diff-dom-streaming/0.3.0
 
 -- stderr --
 TS2304 [ERROR]: Cannot find name 'Node'.
-export default function diff(oldNode: Node, reader: ReadableStreamDefaultReader, options?: Options): Promise<void>;
-                                      ~~~~
-    at file://<tmpdir>/index.d.ts:1:39
+  oldNode: Node,
+           ~~~~
+    at file://<tmpdir>/index.d.ts:2:12
 
 TS2304 [ERROR]: Cannot find name 'Node'.
 type NextNodeCallback = (node: Node) => void;
                                ~~~~
-    at file://<tmpdir>/index.d.ts:2:32
+    at file://<tmpdir>/index.d.ts:7:32
 
 TS2304 [ERROR]: Cannot find name 'Node'.
 type NextNodeCallback = (node: Node) => void;

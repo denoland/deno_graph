@@ -155,7 +155,25 @@ pub fn transform(
   // now emit
   let emitted_source =
     super::emit::emit_program(&allocator, &mut program, specifier.as_str());
-  let emitted_text = emitted_source.text;
+  let (emitted_text, emitted_source_map): (Arc<str>, Arc<str>) =
+    if is_unchanged_by_transform(
+      &allocator,
+      es_module_info,
+      &program,
+      &emitted_source.text,
+    ) {
+      // The fast check output is the original module, so use the original
+      // text. This keeps the output independent of how codegen formats the
+      // code, which lets consumers (ex. the type checking cache) see that
+      // nothing changed. Positions are the same as in the original module,
+      // so no mappings are necessary.
+      (
+        es_module_info.source_text_arc().clone(),
+        EMPTY_SOURCE_MAP.into(),
+      )
+    } else {
+      (emitted_source.text.into(), emitted_source.source_map.into())
+    };
 
   let dts = if options.dts {
     let mut dts_transformer = FastCheckDtsTransformer::new(
@@ -184,10 +202,40 @@ pub fn transform(
 
   Ok(FastCheckModule {
     module_info: module_info.into(),
-    text: emitted_text.into(),
+    text: emitted_text,
     dts,
-    source_map: emitted_source.source_map.into(),
+    source_map: emitted_source_map,
   })
+}
+
+const EMPTY_SOURCE_MAP: &str =
+  r#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
+
+/// Gets if the fast check transform left the module as is, meaning that the
+/// fast check module is equivalent to the original module.
+fn is_unchanged_by_transform<'a>(
+  allocator: &'a Allocator,
+  es_module_info: &EsModuleInfo,
+  transformed_program: &Program<'a>,
+  transformed_text: &str,
+) -> bool {
+  let original_program = es_module_info.program();
+  // Every comment needs to be kept. Some of the dropped ones (ex.
+  // `@deno-types` and triple slash directives) affect type checking.
+  if transformed_program.comments.len() != original_program.comments.len()
+    || transformed_program.body.len() != original_program.body.len()
+  {
+    return false;
+  }
+  // If printing the original program results in the same code, then the
+  // transformed program is equivalent to the original.
+  let mut original_program = original_program.clone_in(allocator);
+  let original_emit = super::emit::emit_program(
+    allocator,
+    &mut original_program,
+    es_module_info.specifier().as_str(),
+  );
+  original_emit.text == transformed_text
 }
 
 enum TransformItemResult {
