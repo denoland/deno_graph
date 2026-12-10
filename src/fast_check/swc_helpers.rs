@@ -39,7 +39,7 @@ pub enum ReturnStatementAnalysis {
 }
 
 pub fn analyze_return_stmts_in_function_body(
-  body: &deno_ast::swc::ast::BlockStmt,
+  body: &deno_ast::swc::ast::FunctionBody,
 ) -> ReturnStatementAnalysis {
   if body.stmts.is_empty() {
     ReturnStatementAnalysis::Void

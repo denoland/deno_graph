@@ -35,7 +35,7 @@ file:///mod.ts: EsModuleInfo {
         ): 3,
         (
             "test2",
-            #5,
+            #6,
         ): 4,
         (
             "test",
