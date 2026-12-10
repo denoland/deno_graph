@@ -203,19 +203,19 @@ impl<'a> RootSymbol<'a> {
         module_id,
         symbol_id: SymbolId(0),
         parent_id: None,
-        exports: IndexMap::from([("default".to_string(), SymbolId(1))]),
-        child_ids: IndexSet::from([SymbolId(1)]),
+        children: Some(Box::new(SymbolChildren {
+          exports: IndexMap::from([("default".to_string(), SymbolId(1))]),
+          child_ids: IndexSet::from([SymbolId(1)]),
+          members: Default::default(),
+        })),
         decls: decls.clone(),
-        members: Default::default(),
       },
       default_symbol: Symbol {
         module_id,
         symbol_id: SymbolId(1),
         parent_id: Some(SymbolId(0)),
         decls,
-        child_ids: Default::default(),
-        exports: Default::default(),
-        members: Default::default(),
+        children: None,
       },
       source_text_info,
     };
@@ -1288,12 +1288,17 @@ impl SymbolDecl {
   }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Symbol {
   module_id: ModuleId,
   symbol_id: SymbolId,
   parent_id: Option<SymbolId>,
   decls: Vec<SymbolDecl>,
+  children: Option<Box<SymbolChildren>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SymbolChildren {
   /// The child declarations of module declarations.
   child_ids: IndexSet<SymbolId>,
   exports: IndexMap<String, SymbolId>,
@@ -1301,7 +1306,33 @@ pub struct Symbol {
   members: IndexSet<SymbolId>,
 }
 
+impl std::fmt::Debug for Symbol {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let children = self.children();
+    f.debug_struct("Symbol")
+      .field("module_id", &self.module_id)
+      .field("symbol_id", &self.symbol_id)
+      .field("parent_id", &self.parent_id)
+      .field("decls", &self.decls)
+      .field("child_ids", &children.child_ids)
+      .field("exports", &children.exports)
+      .field("members", &children.members)
+      .finish()
+  }
+}
+
+static EMPTY_SYMBOL_CHILDREN: std::sync::LazyLock<SymbolChildren> =
+  std::sync::LazyLock::new(Default::default);
+
 impl Symbol {
+  fn children(&self) -> &SymbolChildren {
+    self.children.as_deref().unwrap_or(&EMPTY_SYMBOL_CHILDREN)
+  }
+
+  fn children_mut(&mut self) -> &mut SymbolChildren {
+    self.children.get_or_insert_with(Default::default)
+  }
+
   pub fn new(
     module_id: ModuleId,
     symbol_id: SymbolId,
@@ -1312,9 +1343,7 @@ impl Symbol {
       symbol_id,
       parent_id,
       decls: Default::default(),
-      child_ids: Default::default(),
-      exports: Default::default(),
-      members: Default::default(),
+      children: None,
     }
   }
 
@@ -1354,17 +1383,17 @@ impl Symbol {
 
   /// Export of the symbol by name.
   pub fn export(&self, name: &str) -> Option<SymbolId> {
-    self.exports.get(name).copied()
+    self.children().exports.get(name).copied()
   }
 
   /// Map of exports
   pub fn exports(&self) -> &IndexMap<String, SymbolId> {
-    &self.exports
+    &self.children().exports
   }
 
   /// Identifiers of namespace children (ex. functions, interface found in a namespace).
   pub fn child_ids(&self) -> impl Iterator<Item = SymbolId> + '_ {
-    self.child_ids.iter().copied()
+    self.children().child_ids.iter().copied()
   }
 
   /// The symbol's associated declarations. A symbol can represent many declarations
@@ -1379,7 +1408,7 @@ impl Symbol {
   /// * For classes this is the instance members. The static members are
   ///   available as the children.
   pub fn members(&self) -> &IndexSet<SymbolId> {
-    &self.members
+    &self.children().members
   }
 
   /// Gets if this symbol represents a file dependency.
@@ -1806,6 +1835,9 @@ impl SymbolMut {
       symbol_decl.flags.set_has_overloads();
     }
 
+    if inner.decls.capacity() == 0 {
+      inner.decls.reserve_exact(1);
+    }
     inner.decls.push(symbol_decl);
   }
 
@@ -1814,19 +1846,29 @@ impl SymbolMut {
   }
 
   pub fn add_export(&self, name: String, symbol_id: SymbolId) {
-    self.0.borrow_mut().exports.insert(name, symbol_id);
+    self
+      .0
+      .borrow_mut()
+      .children_mut()
+      .exports
+      .insert(name, symbol_id);
   }
 
   pub fn export(&self, name: &str) -> Option<SymbolId> {
-    self.0.borrow().exports.get(name).copied()
+    self.0.borrow().children().exports.get(name).copied()
   }
 
   pub fn add_child_id(&self, symbol_id: SymbolId) {
-    self.0.borrow_mut().child_ids.insert(symbol_id);
+    self
+      .0
+      .borrow_mut()
+      .children_mut()
+      .child_ids
+      .insert(symbol_id);
   }
 
   pub fn add_member(&self, symbol_id: SymbolId) {
-    self.0.borrow_mut().members.insert(symbol_id);
+    self.0.borrow_mut().children_mut().members.insert(symbol_id);
   }
 
   pub fn borrow_inner(&self) -> Ref<'_, Symbol> {

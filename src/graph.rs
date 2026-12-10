@@ -4163,6 +4163,9 @@ fn fill_module_dependencies(
       !dep.imports.is_empty()
     });
   }
+  for dep in module_dependencies.values_mut() {
+    dep.imports.shrink_to_fit();
+  }
 }
 
 fn analyze_dynamic_arg_template_parts(
