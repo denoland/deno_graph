@@ -350,7 +350,8 @@ async fn test_version(
       && let Some(diagnostics) = module.fast_check_diagnostics()
     {
       for diagnostic in diagnostics {
-        if fast_check_diagnostic_ranges.insert(diagnostic.range()) {
+        let key = diagnostic.range().map(|r| (r.specifier.clone(), r.range));
+        if fast_check_diagnostic_ranges.insert(key) {
           fast_check_diagnostics.push(diagnostic.clone());
         }
       }
