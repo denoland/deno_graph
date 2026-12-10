@@ -401,6 +401,8 @@ dependencies = [
 [[package]]
 name = "deno_ast"
 version = "0.54.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b241b0b83665178ad4ac9498d097e821d8255c70bd9d6174d39a30748ae946d4"
 dependencies = [
  "base64",
  "capacity_builder",
