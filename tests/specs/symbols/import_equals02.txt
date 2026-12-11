@@ -42,11 +42,11 @@ file:///a.ts: EsModuleInfo {
         ): 2,
         (
             "Other",
-            #3,
+            #4,
         ): 3,
         (
             "MyTest",
-            #4,
+            #5,
         ): 6,
     },
     symbols: {

@@ -1248,7 +1248,7 @@ impl<'a> FastCheckTransformer<'a> {
       // arrow functions can not be generators, let's ignore
 
       match &mut *n.body {
-        BlockStmtOrExpr::BlockStmt(body) => {
+        ArrowFunctionBody::FunctionBody(body) => {
           self.transform_function_body_block_stmt(
             range,
             &mut n.return_type,
@@ -1257,7 +1257,7 @@ impl<'a> FastCheckTransformer<'a> {
             n.is_async,
           )?;
         }
-        BlockStmtOrExpr::Expr(expr) => {
+        ArrowFunctionBody::Expr(expr) => {
           let inferred_type =
             self.maybe_infer_type_from_expr(expr, DeclMutabilityKind::Mutable);
           match inferred_type {
@@ -1293,11 +1293,10 @@ impl<'a> FastCheckTransformer<'a> {
       // there is an explicit return type, so we can clear the body
       let return_expr = replacement_return_value(&t.type_ann);
       *n.body = return_expr
-        .map(|e| BlockStmtOrExpr::Expr(paren_expr(e)))
+        .map(|e| ArrowFunctionBody::Expr(paren_expr(e)))
         .unwrap_or_else(|| {
-          BlockStmtOrExpr::BlockStmt(BlockStmt {
+          ArrowFunctionBody::FunctionBody(FunctionBody {
             span: DUMMY_SP,
-            ctxt: SyntaxContext::default(),
             stmts: vec![],
           })
         });
@@ -1319,7 +1318,7 @@ impl<'a> FastCheckTransformer<'a> {
     &mut self,
     range: SourceRange,
     return_type: &mut Option<Box<TsTypeAnn>>,
-    body: &mut BlockStmt,
+    body: &mut FunctionBody,
     function_kind: FunctionKind,
     is_async: bool,
   ) -> Result<(), Vec<FastCheckDiagnostic>> {
