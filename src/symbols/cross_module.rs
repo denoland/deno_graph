@@ -356,30 +356,24 @@ fn go_to_file_export<'a>(
             /* prefer_types */ true,
           );
           let maybe_module = maybe_specifier.and_then(specifier_to_module);
-          let mut visited = HashSet::new();
-          if let Some(module) = maybe_module {
-            // todo(dsherret): this could be optimized to use an iterator
-            let inner = exports_and_re_exports_inner(
+          if let Some(module) = maybe_module
+            && let Some(resolved_rexport) = resolve_export_name_inner(
               module_graph,
               module,
+              export_name,
               specifier_to_module,
-              &mut visited,
+              &mut HashSet::new(),
+            )
+          {
+            let paths = find_definition_paths_internal(
+              module_graph,
+              resolved_rexport.module,
+              resolved_rexport.symbol(),
+              visited_symbols,
+              specifier_to_module,
             );
-            for (name, item) in inner.resolved {
-              if name == export_name {
-                let resolved_rexport = item.as_resolved_export();
-                let paths = find_definition_paths_internal(
-                  module_graph,
-                  resolved_rexport.module,
-                  resolved_rexport.symbol(),
-                  visited_symbols,
-                  specifier_to_module,
-                );
-                if !paths.is_empty() {
-                  return paths;
-                }
-                break;
-              }
+            if !paths.is_empty() {
+              return paths;
             }
           }
         }
@@ -529,10 +523,14 @@ fn resolve_qualified_export_name_internal<'a>(
   specifier_to_module: &impl Fn(&ModuleSpecifier) -> Option<ModuleInfoRef<'a>>,
 ) -> Vec<DefinitionPathNode<'a>> {
   debug_assert!(!parts.is_empty());
-  let exports = exports_and_re_exports(graph, module, specifier_to_module);
   let export_name = &parts[0];
-  if let Some(resolved) = exports.resolved.get(export_name) {
-    let resolved = resolved.as_resolved_export();
+  if let Some(resolved) = resolve_export_name_inner(
+    graph,
+    module,
+    export_name,
+    specifier_to_module,
+    &mut HashSet::new(),
+  ) {
     resolve_qualified_name_internal(
       graph,
       resolved.module,
@@ -808,6 +806,65 @@ pub fn exports_and_re_exports<'a>(
     specifier_to_module,
     &mut Default::default(),
   )
+}
+
+pub fn resolve_export_name<'a>(
+  module_graph: &'a ModuleGraph,
+  module: ModuleInfoRef<'a>,
+  name: &str,
+  specifier_to_module: &impl Fn(&ModuleSpecifier) -> Option<ModuleInfoRef<'a>>,
+) -> Option<ResolvedExport<'a>> {
+  resolve_export_name_inner(
+    module_graph,
+    module,
+    name,
+    specifier_to_module,
+    &mut HashSet::new(),
+  )
+}
+
+fn resolve_export_name_inner<'a>(
+  module_graph: &'a ModuleGraph,
+  module: ModuleInfoRef<'a>,
+  name: &str,
+  specifier_to_module: &impl Fn(&ModuleSpecifier) -> Option<ModuleInfoRef<'a>>,
+  visited: &mut HashSet<&'a ModuleSpecifier>,
+) -> Option<ResolvedExport<'a>> {
+  if !visited.insert(module.specifier()) {
+    return None;
+  }
+  if let Some(symbol_id) = module.module_symbol().exports().get(name) {
+    return Some(ResolvedExport {
+      module,
+      symbol_id: *symbol_id,
+    });
+  }
+  if name == "default" {
+    return None;
+  }
+  for re_export_specifier in
+    module.re_export_all_specifiers().into_iter().flatten()
+  {
+    let maybe_module = module_graph
+      .resolve_dependency(
+        re_export_specifier,
+        module.specifier(),
+        /* prefer_types */ true,
+      )
+      .and_then(specifier_to_module);
+    if let Some(module) = maybe_module
+      && let Some(resolved) = resolve_export_name_inner(
+        module_graph,
+        module,
+        name,
+        specifier_to_module,
+        visited,
+      )
+    {
+      return Some(resolved);
+    }
+  }
+  None
 }
 
 fn exports_and_re_exports_inner<'a>(

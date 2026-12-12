@@ -1556,6 +1556,19 @@ impl<'a> ModuleInfoRef<'a> {
     )
   }
 
+  pub fn resolve_export(
+    &self,
+    root_symbol: &'a RootSymbol,
+    name: &str,
+  ) -> Option<cross_module::ResolvedExport<'a>> {
+    cross_module::resolve_export_name(
+      root_symbol.module_graph,
+      *self,
+      name,
+      &|specifier| root_symbol.module_from_specifier(specifier),
+    )
+  }
+
   pub fn re_export_all_nodes(
     &self,
   ) -> Option<impl Iterator<Item = &'a ExportAll> + use<'a>> {
