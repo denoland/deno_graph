@@ -1201,6 +1201,44 @@ async fn test_jsr_package_with_only_yanked_stable_versions() {
   assert_eq!(result.graph.packages.used_yanked_packages().count(), 0);
 }
 
+#[tokio::test]
+async fn test_jsr_wildcard_keeps_locked_prerelease_after_stable_release() {
+  let req = PackageReq::from_str("@scope/a").unwrap();
+  let pinned = PackageNv::from_str("@scope/a@1.0.0-rc.2").unwrap();
+  let mut builder = TestBuilder::new();
+  builder
+    .with_loader(|loader| {
+      loader.remote.add_source_with_text(
+        "file:///mod.ts",
+        "import \"jsr:@scope/a\";\nimport \"jsr:@scope/b\";",
+      );
+      for name in ["@scope/a", "@scope/b"] {
+        add_cached_jsr_package(loader, name, &["1.0.0-rc.2", "2.0.0"]);
+      }
+    })
+    .prefer_cached_jsr_versions(true)
+    .lockfile_jsr_packages(BTreeMap::from([
+      (req.clone(), pinned.clone()),
+      (
+        PackageReq::from_str("@scope/b@1.0.0-rc.2").unwrap(),
+        PackageNv::from_str("@scope/b@1.0.0-rc.2").unwrap(),
+      ),
+    ]));
+  let result = builder.build().await;
+  result.graph.valid().unwrap();
+
+  let mappings = result.graph.packages.mappings();
+  assert_eq!(mappings.get(&req), Some(&pinned));
+  assert_eq!(
+    mappings
+      .get(&PackageReq::from_str("@scope/b").unwrap())
+      .unwrap()
+      .to_string(),
+    "@scope/b@2.0.0",
+  );
+  assert_eq!(builder.cached_jsr_version_manifest_probe_count(), 1);
+}
+
 // The newest dependency date still excludes pre-releases picked up by the
 // fallback, so resolution falls back to the newest pre-release published
 // before the cutoff.
