@@ -26,6 +26,7 @@ use crate::module_specifier::is_fs_root_specifier;
 use crate::module_specifier::resolve_import;
 use crate::packages::JsrPackageInfo;
 use crate::packages::JsrPackageVersionInfo;
+use crate::packages::JsrVersionResolverResolvedVersion;
 use crate::packages::PackageSpecifiers;
 use crate::packages::prerelease_fallback_applies;
 use crate::packages::version_matches;
@@ -45,6 +46,7 @@ use deno_semver::SmallStackString;
 use deno_semver::StackString;
 use deno_semver::Version;
 use deno_semver::VersionReq;
+use deno_semver::WILDCARD_VERSION_REQ;
 use deno_semver::jsr::JsrDepPackageReq;
 use deno_semver::jsr::JsrPackageNvReference;
 use deno_semver::jsr::JsrPackageReqReference;
@@ -4935,11 +4937,10 @@ impl<'a, 'graph> Builder<'a, 'graph> {
         Ok(info) => {
           let package_req = pending_resolution.package_ref.req();
           let cached_versions = if !self.prefer_cached_jsr_versions
+            || self.jsr_wildcard_prerelease_pin(package_req).is_some()
             || self.jsr_unification_decides(package_req, &info)
           {
-            // Either the feature is off, or in-graph version unification
-            // (step 1 of `resolve_version`) is going to decide this req, in
-            // which case the cached-manifest probe would be pure waste.
+            // The feature is off or the graph already determines the version.
             &empty_cached_versions
           } else {
             self
@@ -5442,6 +5443,22 @@ impl<'a, 'graph> Builder<'a, 'graph> {
     }
   }
 
+  fn jsr_wildcard_prerelease_pin(
+    &self,
+    package_req: &PackageReq,
+  ) -> Option<&Version> {
+    if package_req.version_req != *WILDCARD_VERSION_REQ {
+      return None;
+    }
+    self
+      .graph
+      .packages
+      .mappings()
+      .get(package_req)
+      .map(|nv| &nv.version)
+      .filter(|version| !version.pre.is_empty())
+  }
+
   fn resolve_jsr_nv(
     &mut self,
     package_req: &PackageReq,
@@ -5451,17 +5468,28 @@ impl<'a, 'graph> Builder<'a, 'graph> {
     let version_resolver = self
       .jsr_version_resolver
       .get_for_package(&package_req.name, package_info);
-    let resolved_version = version_resolver.resolve_version(
-      package_req,
-      self
-        .graph
-        .packages
-        .versions_by_name(&package_req.name)
-        .into_iter()
-        .flatten()
-        .map(|nv| &nv.version),
-      cached_versions,
-    )?;
+    let resolved_version =
+      if let Some(version) = self.jsr_wildcard_prerelease_pin(package_req) {
+        JsrVersionResolverResolvedVersion {
+          is_yanked: package_info
+            .versions
+            .get(version)
+            .is_some_and(|info| info.yanked),
+          version,
+        }
+      } else {
+        version_resolver.resolve_version(
+          package_req,
+          self
+            .graph
+            .packages
+            .versions_by_name(&package_req.name)
+            .into_iter()
+            .flatten()
+            .map(|nv| &nv.version),
+          cached_versions,
+        )?
+      };
     let version = resolved_version.version.clone();
     if resolved_version.is_yanked {
       self.graph.packages.add_used_yanked_package(PackageNv {
